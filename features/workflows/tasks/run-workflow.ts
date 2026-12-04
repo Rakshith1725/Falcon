@@ -75,26 +75,48 @@ export const runWorkflowTask = task({
 
     publishSteps()
 
-    // The run owns one Browserbase session, opened lazily on the first browser step
-    // and reused by every later one, so the recording spans the whole flow. The
-    // LLM routes through Browserbase's Model Gateway (BROWSERBASE_API_KEY), so no
-    // separate provider key is needed.
+    // Browser mode is selected per Trigger.dev environment. Use LOCAL only when
+    // the Trigger.dev worker is running on the same machine as Chrome. A deployed
+    // Trigger.dev worker cannot reach Chrome on your laptop via 127.0.0.1.
+    const browserMode = process.env.BROWSER_MODE ?? "BROWSERBASE"
+    if (browserMode !== "LOCAL" && browserMode !== "BROWSERBASE") {
+      throw new Error(
+        'Invalid BROWSER_MODE. Expected "LOCAL" or "BROWSERBASE".'
+      )
+    }
+
+    // The run owns one browser session, opened lazily on the first browser step
+    // and reused by every later step.
     let stagehand: Stagehand | undefined
-    // The Browserbase session id, captured the moment the session opens so it can
-    // be returned in the run's output — a panel reads it there to fetch the replay
-    // once the run finishes and the recording is available.
+    // Only Browserbase runs have a session id/replay URL.
     let browserbaseSessionId: string | undefined
     const getStagehand = async () => {
       if (stagehand) return stagehand
-      stagehand = new Stagehand({
-        env: "BROWSERBASE",
-        apiKey: process.env.BROWSERBASE_API_KEY!,
-        model: "google/gemini-2.5-flash",
-        // Pino's logging backend spawns a thread-stream worker (lib/worker.js)
-        // that can't be resolved inside trigger.dev's bundled output. Disable it —
-        // the option exists for exactly these minimal/bundled environments.
-        disablePino: true,
-      })
+
+      if (browserMode === "LOCAL") {
+        // Attach to the Chrome instance started with --remote-debugging-port.
+        // keepAlive lets Stagehand disconnect after the workflow without closing
+        // Chrome, so the user's tabs and signed-in sessions remain available.
+        stagehand = new Stagehand({
+          env: "LOCAL",
+          localBrowserLaunchOptions: {
+            cdpUrl: process.env.CHROME_CDP_URL ?? "http://127.0.0.1:9222",
+          },
+          model: "google/gemini-2.5-flash",
+          keepAlive: true,
+          disablePino: true,
+        })
+      } else {
+        // Browserbase uses its Model Gateway, so no separate Google API key is
+        // required in this mode.
+        stagehand = new Stagehand({
+          env: "BROWSERBASE",
+          apiKey: process.env.BROWSERBASE_API_KEY!,
+          model: "google/gemini-2.5-flash",
+          disablePino: true,
+        })
+      }
+
       await stagehand.init()
       browserbaseSessionId = stagehand.browserbaseSessionID
       return stagehand
@@ -146,7 +168,7 @@ export const runWorkflowTask = task({
       } catch (error) {
         // Flush the "failed" state before the throw unwinds the run: a thrown run
         // returns no output, so this flushed metadata is the only way the canvas
-        // ever learns which node failed — and the only place its error survives.
+        // ever learns which step failed — and the only place its error survives.
         step.status = "failed"
         step.durationMs = Date.now() - startedAt
         step.error = error instanceof Error ? error.message : String(error)
