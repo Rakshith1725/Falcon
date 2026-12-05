@@ -39,4 +39,6 @@ next-env.d.ts
 .trigger
 .agents
 .claude
+.github
 trigger_dev_run.log
+AGENTS.md

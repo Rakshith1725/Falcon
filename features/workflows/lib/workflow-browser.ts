@@ -1,6 +1,6 @@
 import { Stagehand } from "@browserbasehq/stagehand"
 
-const model = "google/gemini-2.5-flash"
+const model = "google/gemini-3.5-flash-lite"
 
 // Resolve Chrome's HTTP discovery endpoint on every run. The WebSocket path
 // changes when Chrome restarts and belongs only to the local worker.
@@ -97,6 +97,6 @@ export async function createWorkflowBrowser(
     disablePino: true,
     disableAPI: true,
     verbose: 0,
-    logger: () => {},
+    logger: () => { },
   })
 }
