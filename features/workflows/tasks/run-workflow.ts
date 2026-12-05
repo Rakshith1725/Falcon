@@ -1,7 +1,8 @@
 import toposort from "toposort"
 import { logger, metadata, task } from "@trigger.dev/sdk"
 import type { DeserializedJson } from "@trigger.dev/core"
-import { Stagehand } from "@browserbasehq/stagehand"
+import type { Stagehand } from "@browserbasehq/stagehand"
+import { createWorkflowBrowser } from "@/features/workflows/lib/workflow-browser"
 import { nodeExecutors } from "@/features/workflows/nodes/node-executors"
 import {
   interpolate,
@@ -28,13 +29,11 @@ export type RunStep = {
   error?: string
 }
 
-// The Trigger.dev task the Run button fires. It loads the saved graph, works out
-// what order the nodes should run in, and walks them. For now each node just
-// announces itself — real execution (per-node executors, live progress, browser
-// sessions) gets layered on from here.
 export const runWorkflowTask = task({
   id: "run-workflow",
-  run: async ({ workflowId, orgId }: { workflowId: string; orgId: string }) => {
+  // One local profile has one active browser shared by all local runs.
+  queue: process.env.BROWSER_MODE === "LOCAL" ? { concurrencyLimit: 1 } : undefined,
+  run: async ({ workflowId, orgId }: { workflowId: string; orgId: string }, { ctx }) => {
     const workflow = await getWorkflow(orgId, workflowId)
     if (!workflow?.graph) throw new Error(`Workflow ${workflowId} has no graph`)
 
@@ -75,28 +74,19 @@ export const runWorkflowTask = task({
 
     publishSteps()
 
-    // The run owns one Browserbase session, opened lazily on the first browser step
-    // and reused by every later one, so the recording spans the whole flow. The
-    // LLM routes through Browserbase's Model Gateway (BROWSERBASE_API_KEY), so no
-    // separate provider key is needed.
     let stagehand: Stagehand | undefined
-    // The Browserbase session id, captured the moment the session opens so it can
-    // be returned in the run's output — a panel reads it there to fetch the replay
-    // once the run finishes and the recording is available.
-    let browserbaseSessionId: string | undefined
     const getStagehand = async () => {
       if (stagehand) return stagehand
-      stagehand = new Stagehand({
-        env: "BROWSERBASE",
-        apiKey: process.env.BROWSERBASE_API_KEY!,
-        model: "google/gemini-2.5-flash",
-        // Pino's logging backend spawns a thread-stream worker (lib/worker.js)
-        // that can't be resolved inside trigger.dev's bundled output. Disable it —
-        // the option exists for exactly these minimal/bundled environments.
-        disablePino: true,
-      })
-      await stagehand.init()
-      browserbaseSessionId = stagehand.browserbaseSessionID
+      stagehand = await createWorkflowBrowser(ctx.environment.type, orgId)
+      try {
+        await stagehand.init()
+      } catch (error) {
+        // Transport errors may include the private debugger WebSocket URL.
+        if (process.env.BROWSER_MODE === "LOCAL") {
+          throw new Error("Could not attach to Falcon Chrome. Check the debugging port and leave a tab open.")
+        }
+        throw error
+      }
       return stagehand
     }
 
@@ -105,64 +95,66 @@ export const runWorkflowTask = task({
     // populated by the time we run it.
     const outputs: NodeOutputs = {}
 
-    for (let i = 0; i < order.length; i++) {
-      const id = order[i]
-      const step = steps[i]
-      const node = byId.get(id)!
-      logger.log(`Running step: ${node.data.title}`)
+    try {
+      for (let i = 0; i < order.length; i++) {
+        const id = order[i]
+        const step = steps[i]
+        const node = byId.get(id)!
+        logger.log(`Running step: ${node.data.title}`)
 
-      // A node with no executor (the start trigger) does no work and produces no
-      // output — mark it done rather than leaving it "pending", which reads as
-      // skipped forever in the console.
-      const executor = nodeExecutors[node.data.type]
-      if (!executor) {
-        step.status = "done"
-        publishSteps()
-        continue
-      }
+        // A node with no executor (the start trigger) does no work and produces no
+        // output — mark it done rather than leaving it "pending", which reads as
+        // skipped forever in the console.
+        const executor = nodeExecutors[node.data.type]
+        if (!executor) {
+          step.status = "done"
+          publishSteps()
+          continue
+        }
 
-      // Mark running before the executor and flush immediately: the "done" set
-      // below happens before the SDK's next background flush, so without forcing
-      // it here the "running" state is overwritten and the canvas never spins.
-      step.status = "running"
-      publishSteps()
-      await metadata.flush()
-
-      // Swap {{ nodeId.path }} placeholders for upstream output before running.
-      const values = Object.fromEntries(
-        Object.entries(node.data.values).map(([key, text]) => [
-          key,
-          interpolate({ text, outputs }),
-        ])
-      )
-
-      // Time the executor so the console can show how long the step took, on
-      // both the success and failure paths.
-      const startedAt = Date.now()
-      try {
-        const output = await executor({ values, getStagehand })
-        outputs[id] = output
-        step.output = output
-      } catch (error) {
-        // Flush the "failed" state before the throw unwinds the run: a thrown run
-        // returns no output, so this flushed metadata is the only way the canvas
-        // ever learns which node failed — and the only place its error survives.
-        step.status = "failed"
-        step.durationMs = Date.now() - startedAt
-        step.error = error instanceof Error ? error.message : String(error)
+        // Mark running before the executor and flush immediately: the "done" set
+        // below happens before the SDK's next background flush, so without forcing
+        // it here the "running" state is overwritten and the canvas never spins.
+        step.status = "running"
         publishSteps()
         await metadata.flush()
-        await stagehand?.close()
-        throw error
+
+        // Swap {{ nodeId.path }} placeholders for upstream output before running.
+        const values = Object.fromEntries(
+          Object.entries(node.data.values).map(([key, text]) => [
+            key,
+            interpolate({ text, outputs }),
+          ])
+        )
+
+        // Time the executor so the console can show how long the step took, on
+        // both the success and failure paths.
+        const startedAt = Date.now()
+        try {
+          const output = await executor({ values, getStagehand })
+          outputs[id] = output
+          step.output = output
+        } catch (error) {
+          // Flush the "failed" state before the throw unwinds the run: a thrown run
+          // returns no output, so this flushed metadata is the only way the canvas
+          // ever learns which node failed — and the only place its error survives.
+          step.status = "failed"
+          step.durationMs = Date.now() - startedAt
+          step.error = error instanceof Error ? error.message : String(error)
+          publishSteps()
+          await metadata.flush()
+          throw error
+        }
+
+        step.status = "done"
+        step.durationMs = Date.now() - startedAt
+        publishSteps()
       }
-
-      step.status = "done"
-      step.durationMs = Date.now() - startedAt
-      publishSteps()
+      return { steps, browserbaseSessionId: stagehand?.browserbaseSessionID }
+    } finally {
+      // In v3 this disconnects an externally attached CDP context. Cloud
+      // sessions retain their original end-of-run cleanup behavior.
+      await stagehand?.close()
     }
-
-    await stagehand?.close()
-
-    return { steps, browserbaseSessionId }
   },
 })

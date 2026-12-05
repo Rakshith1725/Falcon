@@ -1,5 +1,3 @@
-import { resend } from "@/lib/resend"
-
 export async function sendEmail({
   to,
   subject,
@@ -9,6 +7,7 @@ export async function sendEmail({
   subject: string
   body: string
 }) {
+  const { resend } = await import("@/lib/resend")
   const { data, error } = await resend.emails.send({
     from: "onboarding@resend.dev",
     to,
