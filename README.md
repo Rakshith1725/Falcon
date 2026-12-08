@@ -6,7 +6,7 @@ Falcon's workflow editor runs in Next.js. The Run action saves the graph and que
 
 | Worker setting | Browser and lifecycle | Model and recording |
 | --- | --- | --- |
-| `BROWSER_MODE=LOCAL` | A Trigger.dev development worker on your Windows PC attaches to the dedicated Chrome profile over loopback CDP. Cleanup detaches the worker and leaves Chrome open. | Stagehand uses `google/gemini-2.5-flash` with `GOOGLE_API_KEY`. Watch the Chrome window live. |
+| `BROWSER_MODE=LOCAL` | A Trigger.dev development worker on your Windows PC attaches to the dedicated Chrome profile over loopback CDP. Cleanup detaches the worker and leaves Chrome open. | Stagehand uses `google/gemini-3.5-flash-lite` with `GOOGLE_API_KEY`. Watch the Chrome window live. |
 | `BROWSER_MODE=BROWSERBASE` (default) | The worker creates and releases a Browserbase cloud session. This works with deployed Trigger.dev workers. | Existing model configuration and Browserbase session replay. Set `BROWSERBASE_API_KEY`. |
 
 ## Use your existing Windows checkout
@@ -59,7 +59,7 @@ npm run dev
 ```powershell
 # Terminal 2, on the same Windows machine as Chrome
 Set-Location C:\Study\project\Falcon
-npx trigger.dev@4.5.11 dev --env-file .env.local
+npx trigger.dev dev --env-file .env.local
 ```
 
 Sign in to Trigger.dev when prompted and wait for the worker to report ready. Use a single dev worker for this profile. Local workflow runs are queued one at a time. Restart the worker after changing provider settings. A deployed worker's loopback address belongs to its own host.

@@ -75,7 +75,7 @@
     "prettier": "^3.8.3",
     "prettier-plugin-tailwindcss": "^0.8.0",
     "tailwindcss": "^4",
-    "trigger.dev": "^4.9.1",
+    "trigger.dev": "4.9.3",
     "typescript": "^5"
   }
 }
