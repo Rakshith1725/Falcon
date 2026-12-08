@@ -2,7 +2,6 @@ import * as Sentry from "@sentry/nextjs"
 import { auth } from "@clerk/nextjs/server"
 import { NotFoundError } from "@browserbasehq/sdk"
 
-import { browserbase } from "@/lib/browserbase"
 
 // Proxies a Browserbase session's replay so the browser can play it back. The
 // retrieval needs the secret API key, so it can only happen server-side — the
@@ -21,6 +20,8 @@ export async function GET(
     return new Response("Unauthorized", { status: 401 })
   }
 
+  if (!process.env.BROWSERBASE_API_KEY) return new Response(null, { status: 404 })
+  const { browserbase } = await import("@/lib/browserbase")
   const { sessionId } = await params
 
   Sentry.getIsolationScope().setAttributes({
