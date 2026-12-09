@@ -88,3 +88,34 @@ For live Gemini Observe, Act and Extract, set `FALCON_TEST_LIVE_MODEL=1` and run
 ```powershell
 node --env-file=.env.local --experimental-strip-types --test tests/workflow-browser.test.mjs
 ```
+
+## Windows companion pairing
+
+In Falcon, select your organization, open **Devices**, name the device, and create a pairing code. Run this from the checkout in Windows PowerShell, supplying the HTTPS origin where you signed in:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\companion\falcon.ps1 -Origin https://YOUR-FALCON-HOST
+```
+
+Enter the code at the hidden prompt and confirm the displayed organization and device. Restart the same command to reconnect using Windows Credential Locker. Each code expires after five minutes or one redemption. Creating a new code replaces your previous code for that organization. Six attempts exhaust a code, including the preview and confirmation.
+
+The companion sends a heartbeat every 15 seconds. After 45 seconds without one, the device appears offline on the next dashboard refresh. **Unpair** revokes access immediately. The companion removes its saved credential when Falcon rejects its next heartbeat. Pairing requires no model key or Chrome process.
+
+### Set up the device tables
+
+For an existing Falcon development database with `workflows` and no device tables, use the standalone migration below. Open `psql` from the repository root, connected to the same dedicated development database and schema the app uses. Check the target and existing tables first:
+
+```sql
+SELECT current_database(), current_schema(), to_regclass('workflows'),
+       to_regclass('devices'), to_regclass('device_pairings'), to_regclass('device_pairing_limits');
+```
+
+If only `workflows` exists, run this in that session and refresh **Devices** after the transaction commits:
+
+```text
+\i lib/db/migrations/0001_device_pairing.sql
+```
+
+A fresh database initialized from a full schema migration may already contain all three device tables. Skip the standalone migration in that case. If only some device tables exist, inspect the schema before applying any migration.
+
+To verify the store locally, use Node 24 with PostgreSQL tools (`initdb`, `pg_ctl`, `psql`) on PATH and run `node --test tests/device-pairing.test.mjs`. The suite creates and removes a disposable loopback cluster.

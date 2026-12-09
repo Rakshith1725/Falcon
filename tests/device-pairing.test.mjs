@@ -1,0 +1,102 @@
+import assert from "node:assert/strict"
+import { execFile, spawn } from "node:child_process"
+import { once } from "node:events"
+import { mkdtemp, rm } from "node:fs/promises"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+import { deviceStore } from "../features/devices/store.ts"
+
+const exec = promisify(execFile)
+const migration = fileURLToPath(new URL("../lib/db/migrations/0001_device_pairing.sql", import.meta.url))
+
+// This suite always creates its own PostgreSQL cluster. Never use the app's database URL.
+test("pairing, ownership, presence and revocation in disposable Postgres", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "falcon-pg-"))
+  const probe = createServer().listen(0, "127.0.0.1")
+  await once(probe, "listening")
+  const port = String(probe.address().port)
+  await new Promise(resolve => probe.close(resolve))
+  const data = join(dir, "data")
+  const options = { windowsHide: true, env: Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("PG"))
+  ) }
+  let started = false
+  t.after(async () => {
+    if (started) await exec("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"], options)
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await exec("initdb", ["-D", data, "-A", "trust", "-U", "fixture", "--no-sync", "--no-locale", "-E", "UTF8"], { ...options, timeout: 90000 })
+  // Windows PostgreSQL children can inherit the launcher's pipes. The daemon
+  // writes to its private log and the test waits only for pg_ctl's exit.
+  const launcher = spawn("pg_ctl", ["-D", data, "-l", join(dir, "postgres.log"),
+    "-o", `-h 127.0.0.1 -p ${port}`, "-w", "start"], { ...options, stdio: "ignore" })
+  assert.equal((await once(launcher, "exit"))[0], 0, "fixture Postgres did not start")
+  started = true
+  const args = ["-X", "-h", "127.0.0.1", "-p", port, "-U", "fixture", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
+
+  // psql supplies quoted SQL literals for the fixture parameters. Output contains only
+  // generated fixture data and is parsed privately, including during concurrent claims.
+  async function query(statement, params = []) {
+    const variables = params.flatMap((value, i) => ["-v", `v${i + 1}=${value}`])
+    const child = spawn("psql", [...args, ...variables, "-qA", "-F", "\t", "-P", "footer=off"], options)
+    const closed = once(child, "close")
+    child.stderr.resume()
+    child.stdin.end(statement.replace(/\$(\d+)/g, ":'v$1'") + ";\n")
+    let output = ""
+    for await (const chunk of child.stdout) output += chunk
+    assert.equal((await closed)[0], 0, "fixture SQL failed")
+    const [header, ...lines] = output.trimEnd().split(/\r?\n/)
+    const names = header.split("\t")
+    return lines.map(line => Object.fromEntries(line.split("\t").map((val, i) => [names[i], val || null])))
+  }
+  const store = deviceStore(query)
+  const alice = { userId: "alice", orgId: "shared" }
+  const bob = { userId: "bob", orgId: "shared" }
+  const other = { userId: "alice", orgId: "other" }
+  assert.equal(await store.list(alice), null)
+  await exec("psql", [...args, "-f", migration], options)
+  assert.deepEqual(await store.list(alice), [])
+  const issue = () => store.issue(alice, "Shared Org", "Fixture PC")
+  const expired = await issue()
+  await query("UPDATE device_pairings SET expires_at = now()")
+  assert.equal(await store.pair(expired, true), null)
+
+  const limited = await issue()
+  const [selector, secret] = limited.split("-")
+  const wrong = selector + "-" + (secret.startsWith("a") ? "b" : "a") + secret.slice(1)
+  for (let i = 0; i < 6; i++) assert.equal(await store.pair(wrong, false), null)
+  assert.equal(await store.pair(limited, true), null)
+  const code = await issue()
+  await query("INSERT INTO device_pairing_limits VALUES ($1, now() + interval '1 minute', 30) ON CONFLICT (bucket) DO UPDATE SET attempts = 30", [code[0]])
+  assert.equal(await store.pair(code, true), "rate-limited")
+  await query("UPDATE device_pairing_limits SET resets_at = now()")
+  for (const owner of [bob, other]) {
+    const distinct = await store.issue(owner, owner.orgId, "Another PC")
+    const paired = await store.pair(distinct, true)
+    assert.equal(await store.heartbeat(paired.token), true)
+  }
+  assert.deepEqual(await store.pair(code, false), { organization: "Shared Org", name: "Fixture PC" })
+  const claims = await Promise.all([store.pair(code, true), store.pair(code, true)])
+  assert.equal(claims.filter(Boolean).length, 1)
+  assert.equal(await store.pair(code, true), null)
+  const { token } = claims.find(Boolean)
+  const [device] = await store.list(alice)
+  assert.equal(device.status, "offline")
+  for (const owner of [bob, other]) {
+    const visible = await store.list(owner)
+    assert.equal(visible.length, 1)
+    assert.notEqual(visible[0].id, device.id)
+    await store.revoke(owner, device.id)
+  }
+  assert.equal(await store.heartbeat(token), true)
+  assert.equal((await store.list(alice))[0].status, "online")
+  await query("UPDATE devices SET last_seen_at = now() - interval '46 seconds'")
+  assert.equal((await store.list(alice))[0].status, "offline")
+  await store.revoke(alice, device.id)
+  assert.equal(await store.heartbeat(token), false)
+  assert.equal((await store.list(alice))[0].status, "revoked")
+})

@@ -1,5 +1,5 @@
 import type { Edge } from "@xyflow/react"
-import { jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core"
+import { integer, jsonb, pgTable, primaryKey, text, timestamp, uuid } from "drizzle-orm/pg-core"
 
 import type { StepNodeType } from "@/features/workflows/nodes/node-registry"
 
@@ -18,3 +18,29 @@ export const workflows = pgTable("workflows", {
 })
 
 export type Workflow = typeof workflows.$inferSelect
+
+export const devicePairings = pgTable("device_pairings", {
+  userId: text("user_id").notNull(),
+  orgId: text("org_id").notNull(),
+  orgLabel: text("org_label").notNull(),
+  name: text("name").notNull(),
+  selector: text("selector").notNull().unique(),
+  codeHash: text("code_hash").notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, t => [primaryKey({ columns: [t.userId, t.orgId] })])
+
+export const devices = pgTable("devices", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: text("user_id").notNull(),
+  orgId: text("org_id").notNull(),
+  name: text("name").notNull(),
+  tokenHash: text("token_hash").unique(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+})
+
+export const pairingLimits = pgTable("device_pairing_limits", {
+  bucket: text("bucket").primaryKey(),
+  resetsAt: timestamp("resets_at", { withTimezone: true }).notNull(),
+  attempts: integer("attempts").notNull(),
+})
