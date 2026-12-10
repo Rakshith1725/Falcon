@@ -9,9 +9,28 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { deviceStore } from "../features/devices/store.ts"
+import { executionStore, freezeRun } from "../features/devices/execution.ts"
+import { randomUUID } from "node:crypto"
 
 const exec = promisify(execFile)
 const migration = fileURLToPath(new URL("../lib/db/migrations/0001_device_pairing.sql", import.meta.url))
+const executionMigration = fileURLToPath(new URL("../lib/db/migrations/0001_device_execution.sql", import.meta.url))
+
+test("the submitted graph and target survive subsequent editor changes", () => {
+  const types = ["start", "open-url", "extract"]
+  const graph = { nodes: types.map(type => ({ id: type, data: { type, values: { url: "https://test.invalid" } } })),
+    edges: [{ source: "start", target: "open-url" }, { source: "open-url", target: "extract" }] }
+  const originalDevice = randomUUID()
+  const target = { deviceId: originalDevice }
+  const snapshot = freezeRun(graph, target)
+  graph.nodes[1].data.values.url = "https://changed.invalid"
+  target.deviceId = randomUUID()
+  assert.equal(snapshot.graph.nodes[1].data.values.url, "https://test.invalid")
+  assert.equal(snapshot.target.deviceId, originalDevice)
+  graph.edges.reverse()
+  graph.edges[0].target = "start"
+  assert.throws(() => freezeRun(graph, target), /support/)
+})
 
 // This suite always creates its own PostgreSQL cluster. Never use the app's database URL.
 test("pairing, ownership, presence and revocation in disposable Postgres", async t => {
@@ -42,7 +61,7 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
   // generated fixture data and is parsed privately, including during concurrent claims.
   async function query(statement, params = []) {
     const variables = params.flatMap((value, i) => ["-v", `v${i + 1}=${value}`])
-    const child = spawn("psql", [...args, ...variables, "-qA", "-F", "\t", "-P", "footer=off"], options)
+    const child = spawn("psql", [...args, ...variables, "-qA", "-F", "\t", "-P", "footer=off", "-P", "null=(null)"], options)
     const closed = once(child, "close")
     child.stderr.resume()
     child.stdin.end(statement.replace(/\$(\d+)/g, ":'v$1'") + ";\n")
@@ -51,7 +70,8 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
     assert.equal((await closed)[0], 0, "fixture SQL failed")
     const [header, ...lines] = output.trimEnd().split(/\r?\n/)
     const names = header.split("\t")
-    return lines.map(line => Object.fromEntries(line.split("\t").map((val, i) => [names[i], val || null])))
+    return lines.map(line => Object.fromEntries(line.split("\t").map((val, i) =>
+      [names[i], val === "(null)" ? null : ["command", "result"].includes(names[i]) ? JSON.parse(val) : val])))
   }
   const store = deviceStore(query)
   const alice = { userId: "alice", orgId: "shared" }
@@ -60,6 +80,7 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
   assert.equal(await store.list(alice), null)
   await exec("psql", [...args, "-f", migration], options)
   assert.deepEqual(await store.list(alice), [])
+  await exec("psql", [...args, "-f", executionMigration], options)
   const issue = () => store.issue(alice, "Shared Org", "Fixture PC")
   const expired = await issue()
   await query("UPDATE device_pairings SET expires_at = now()")
@@ -74,9 +95,11 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
   await query("INSERT INTO device_pairing_limits VALUES ($1, now() + interval '1 minute', 30) ON CONFLICT (bucket) DO UPDATE SET attempts = 30", [code[0]])
   assert.equal(await store.pair(code, true), "rate-limited")
   await query("UPDATE device_pairing_limits SET resets_at = now()")
+  const otherTokens = []
   for (const owner of [bob, other]) {
     const distinct = await store.issue(owner, owner.orgId, "Another PC")
     const paired = await store.pair(distinct, true)
+    otherTokens.push(paired.token)
     assert.equal(await store.heartbeat(paired.token), true)
   }
   assert.deepEqual(await store.pair(code, false), { organization: "Shared Org", name: "Fixture PC" })
@@ -96,6 +119,45 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
   assert.equal((await store.list(alice))[0].status, "online")
   await query("UPDATE devices SET last_seen_at = now() - interval '46 seconds'")
   assert.equal((await store.list(alice))[0].status, "offline")
+  await t.test("only the reserved owner, device, session, run and step can exchange commands", async () => {
+    const api = executionStore(query)
+    const session = randomUUID()
+    const run = randomUUID()
+    await assert.rejects(api.reserve(alice, device.id, run), /offline/)
+    assert.ok(await api.connect(token, session))
+    assert.equal(await api.connect(token, randomUUID()), false)
+    for (const owner of [bob, other]) await assert.rejects(api.reserve(owner, device.id, run))
+    await api.reserve(alice, device.id, run)
+    await assert.rejects(api.reserve(alice, device.id, randomUUID()), /busy/)
+    const command = { type: "open-url", value: "https://test.invalid/account" }
+    await api.dispatch(run, "open", command, "wait-open")
+    for (const wrong of otherTokens) assert.equal(await api.poll(wrong, session), null)
+    const claim = (await api.poll(token, session)).command
+    assert.deepEqual(claim.command, command)
+    assert.equal((await api.poll(token, session)).command, undefined)
+    const result = (credential, s, r, step, lease) => api.answer(credential, s, r, step, lease, "Account")
+    for (const wrong of otherTokens) assert.equal(await result(wrong, session, run, "open", claim.claim), undefined)
+    assert.equal(await result(token, randomUUID(), run, "open", claim.claim), undefined)
+    assert.equal(await result(token, session, randomUUID(), "open", claim.claim), undefined)
+    assert.equal(await result(token, session, run, "extract", claim.claim), undefined)
+    assert.equal(await result(token, session, run, "open", randomUUID()), undefined)
+    assert.equal(await result(token, session, run, "open", claim.claim), "wait-open")
+    assert.equal(await api.result(run, "open"), "Account")
+    await api.dispatch(run, "extract", { type: "extract", value: "Read heading" }, "wait-extract")
+    const second = (await api.poll(token, session)).command
+    await query("UPDATE device_execution SET deadline=now()")
+    assert.equal(await result(token, session, run, "extract", second.claim), undefined)
+    await api.disconnect(token, session)
+    assert.equal(await api.poll(token, session), null)
+    const next = randomUUID()
+    assert.ok(await api.connect(token, next))
+    assert.equal((await api.poll(token, next)).command, undefined)
+    await assert.rejects(api.dispatch(run, "later", command, "wait-later"))
+    await api.reserve(alice, device.id, randomUUID())
+    await query("UPDATE device_execution SET seen_at=now()-interval '11 seconds'")
+    assert.equal(await api.poll(token, next), null)
+    assert.equal((await api.targets(alice))[0].status, "offline")
+  })
   await store.revoke(alice, device.id)
   assert.equal(await store.heartbeat(token), false)
   assert.equal((await store.list(alice))[0].status, "revoked")

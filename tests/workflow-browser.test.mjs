@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
-import { once } from "node:events"
+import { fork, spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { EventEmitter, once } from "node:events"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -12,8 +13,28 @@ import { openUrl } from "../features/workflows/nodes/open-url.ts"
 import { act } from "../features/workflows/nodes/act.ts"
 import { observe } from "../features/workflows/nodes/observe.ts"
 import { extract } from "../features/workflows/nodes/extract.ts"
+import { openWorkflowTab } from "../companion/browser.mjs"
+import { serveDevice } from "../companion/session.mjs"
 
 const org = "fixture-org"
+
+test("local Stop disconnects a busy browser before another command can run", async () => {
+  const stop = new AbortController()
+  const calls = []
+  const worker = new EventEmitter()
+  worker.kill = () => { calls.push("disconnect") }
+  worker.send = () => { calls.push("execute"); stop.abort() }
+  await serveDevice({
+    signal: stop.signal, origin: "https://test.invalid", launch: () => worker,
+    post: async action => {
+      calls.push(action)
+      if (action === "poll") return { run: "demo", command: {
+        run: "demo", command: { type: "open-url" }, deadline: new Date(Date.now() + 10000).toISOString(),
+      } }
+    },
+  })
+  assert.deepEqual(calls, ["connect", "poll", "execute", "disconnect", "stop"])
+})
 
 function setEnv(t, values) {
   for (const [key, value] of Object.entries(values)) {
@@ -101,7 +122,13 @@ test(
   async (t) => {
     // This fixture issues its own short-lived test login. Assertions check the
     // protected page as a user would, without reading or printing browser storage.
+    let outsideRequests = 0
     const server = createServer((req, res) => {
+      if (req.url === "/outside") outsideRequests++
+      if (req.url === "/leave-origin") {
+        res.writeHead(302, { Location: `http://localhost:${server.address().port}/outside` }).end()
+        return
+      }
       if (req.url === "/fixture-login") {
         res
           .writeHead(302, {
@@ -165,7 +192,8 @@ test(
     assert.ok(port, "Chrome did not publish a debugger port")
     const cdp = `http://127.0.0.1:${port}`
     const liveModel = process.env.FALCON_TEST_LIVE_MODEL === "1"
-    if (liveModel)
+    const liveDeviceModel = process.env.FALCON_TEST_DEVICE_MODEL === "1"
+    if (liveModel || liveDeviceModel)
       assert.ok(
         process.env.GOOGLE_API_KEY,
         "Live model test requires GOOGLE_API_KEY"
@@ -175,7 +203,7 @@ test(
       CHROME_CDP_URL: cdp,
       FALCON_LOCAL_ORG_ID: org,
       BROWSERBASE_API_KEY: undefined,
-      GOOGLE_API_KEY: liveModel
+      GOOGLE_API_KEY: liveModel || liveDeviceModel
         ? process.env.GOOGLE_API_KEY
         : "unused-for-navigation",
     })
@@ -220,6 +248,46 @@ test(
       }
       assert.ok((await fetch(cdp + "/json/version")).ok)
     }
+    await t.test("local coordinator simulation returns the signed-in heading through the companion process", async () => {
+      await assert.rejects(openWorkflowTab(origin, "https://example.org"), /approved origin/)
+      await assert.rejects(openWorkflowTab(origin, origin + "/leave-origin"))
+      assert.equal(outsideRequests, 0)
+      const targets = async () => (await (await fetch(cdp + "/json/list")).json()).filter(t => t.type === "page")
+      const original = await targets()
+      const stop = new AbortController()
+      const run = randomUUID()
+      const deadline = new Date(Date.now() + 90000).toISOString()
+      const commands = [
+        { type: "open-url", value: origin + "/account" },
+        { type: "extract", value: "Return the signed-in h1 heading verbatim" },
+      ].map(command => ({ run, step: command.type, command, claim: randomUUID(), deadline }))
+      const outputs = []
+      let sent = 0
+      let disconnected = false
+      async function post(action, result) {
+        if (action === "poll") {
+          return { run, command: sent === outputs.length ? commands[sent++] : undefined }
+        }
+        if (action === "result") {
+          const { step, claim } = commands[outputs.length]
+          assert.deepEqual({ run: result.run, step: result.step, claim: result.claim }, { run, step, claim })
+          assert.ok(result.text, "browser returned an execution failure")
+          outputs.push(result.text)
+          if (outputs.length === 1) assert.equal((await targets()).length, original.length + 1)
+          if (outputs.length === 2) stop.abort()
+        }
+        if (action === "stop") disconnected = true
+      }
+      await serveDevice({ origin, signal: stop.signal, post, launch: () =>
+        fork(new URL("../companion/browser.mjs", import.meta.url), [], {
+          stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+          execArgv: liveDeviceModel ? [] : ["--import", new URL("./fixtures/heading-model.mjs", import.meta.url).href],
+        }) })
+      assert.equal(disconnected, true)
+      assert.equal(outputs[0], "Test account")
+      assert.match(outputs[1], /Test account/i)
+      assert.deepEqual((await targets()).map(t => t.id), original.map(t => t.id))
+    })
   }
 )
 

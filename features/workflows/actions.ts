@@ -11,6 +11,14 @@ import type { runWorkflowTask } from "@/features/workflows/tasks/run-workflow";
 import { liveblocks } from "@/lib/liveblocks"
 import { createWorkflow, deleteWorkflow, saveWorkflowGraph } from "@/features/workflows/data"
 import { WorkflowGraph } from "@/lib/db/schema"
+import { randomUUID } from "node:crypto"
+import { freezeRun, type ExecutionTarget } from "@/features/devices/execution"
+import { executions } from "@/features/devices/execution-server"
+import { currentOwner } from "@/features/devices/server"
+
+export async function listExecutionTargets() {
+  return executions.targets(await currentOwner())
+}
 
 export async function createWorkflowAction(name: string) {
   const { orgId } = await auth()
@@ -61,57 +69,68 @@ export async function deleteWorkflowAction(id: string) {
 export async function runWorkflowAction({
   id,
   graph,
+  target = process.env.BROWSER_MODE === "LOCAL" ? "worker" : "cloud",
 }: {
   id: string
   graph: WorkflowGraph
+  target?: ExecutionTarget
 }) {
-  const { orgId } = await auth()
+  const { orgId, userId } = await currentOwner()
 
-  if (!orgId) {
-    throw new Error("No active organization")
-  }
-
-  // The Agent node is Pro-only. Enforce it here rather than in the run task: the
-  // action holds the Clerk session (and has()), while the Trigger.dev task runs
-  // with no auth context. has() evaluates the active org, confirmed above.
   Sentry.getIsolationScope().setAttributes({
     action: "runWorkflowAction",
     orgId,
     workflowId: id,
   })
-
-
-
-  try {
-    await saveWorkflowGraph({ orgId, id, graph })
-  } catch (error) {
-    Sentry.logger.warn("Workflow run blocked — graph validation failed", {
+  const snapshot = freezeRun(graph, target)
+  const { name } = await saveWorkflowGraph({
+    orgId,
+    id,
+    graph: snapshot.graph,
+  }).catch((error) => {
+    Sentry.logger.warn("Workflow run blocked while saving graph", {
       workflowId: id,
       orgId,
     })
     throw error
-  }
-
-  const handle = await tasks.trigger<typeof runWorkflowTask>(
-    "run-workflow",
-    { workflowId: id, orgId },
-    { tags: [`workflow:${id}`] }
-  )
+  })
+  const deviceRun = typeof target === "object" ? randomUUID() : undefined
+  if (deviceRun && typeof target === "object")
+    await executions.reserve({ orgId, userId }, target.deviceId, deviceRun)
+  const handle = await tasks
+    .trigger<typeof runWorkflowTask>(
+      "run-workflow",
+      { workflowId: id, orgId, userId, name, ...snapshot, deviceRun },
+      {
+        tags: [deviceRun ? `device:${id}:${userId}` : `workflow:${id}`],
+        ...(deviceRun ? { maxAttempts: 1, ttl: "45s" } : {}),
+      }
+    )
+    .catch(async (error) => {
+      if (deviceRun) await executions.release(deviceRun)
+      throw error
+    })
 
   Sentry.logger.info("Workflow run triggered", {
     workflowId: id,
     orgId,
     runId: handle.id,
     nodeCount: graph.nodes.length,
-    
   })
 
   return handle
 }
 
 export async function cancelWorkflowRunAction(runId: string) {
-  const { orgId } = await auth()
-  if (!orgId) throw new Error("No active organization")
+  const { userId, orgId } = await currentOwner()
+  const run = await runs.retrieve<typeof runWorkflowTask>(runId)
+  if (
+    run.taskIdentifier !== "run-workflow" ||
+    run.payload?.orgId !== orgId ||
+    (run.payload.deviceRun && run.payload.userId !== userId)
+  )
+    throw new Error("Run unavailable")
+  if (run.payload.deviceRun) await executions.release(run.payload.deviceRun)
 
   Sentry.getIsolationScope().setAttributes({
     action: "cancelWorkflowRunAction",

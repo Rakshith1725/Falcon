@@ -4,7 +4,7 @@ const isPublicRoute = createRouteMatcher(["/sign-in(.*)", "/sign-up(.*)"])
 
 export default clerkMiddleware(async (auth, request) => {
   const deviceEndpoint = request.method === "POST" &&
-    ["/api/companion/pair", "/api/companion/heartbeat"].includes(request.nextUrl.pathname)
+    ["/api/companion/pair", "/api/companion/heartbeat", "/api/companion/execution"].includes(request.nextUrl.pathname)
   if (!deviceEndpoint && !isPublicRoute(request)) {
     await auth.protect()
   }

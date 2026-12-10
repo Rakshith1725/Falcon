@@ -51,9 +51,10 @@ async function discoverChrome(origin: string) {
 
 export async function createWorkflowBrowser(
   environmentType: string,
-  orgId: string
+  orgId: string,
+  forceCloud = false
 ) {
-  const mode = process.env.BROWSER_MODE ?? "BROWSERBASE"
+  const mode = forceCloud ? "BROWSERBASE" : process.env.BROWSER_MODE ?? "BROWSERBASE"
   if (mode === "BROWSERBASE") {
     if (!process.env.BROWSERBASE_API_KEY)
       throw new Error("Set BROWSERBASE_API_KEY for BROWSERBASE mode.")
@@ -75,6 +76,12 @@ export async function createWorkflowBrowser(
     throw new Error(
       "This organization is not configured for the local Chrome profile."
     )
+  return attachCompanionBrowser()
+}
+
+// Called on the Chrome machine, either by the guarded development worker or
+// by the locally armed companion. CDP discovery always stays on loopback.
+export async function attachCompanionBrowser() {
   if (!process.env.GOOGLE_API_KEY)
     throw new Error("Set GOOGLE_API_KEY for LOCAL mode.")
   if (

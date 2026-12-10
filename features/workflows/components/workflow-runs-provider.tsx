@@ -18,6 +18,7 @@ const WorkflowRunsContext = createContext<WorkflowRunsContextValue | null>(null)
 
 interface WorkflowRunsProviderProps {
   workflowId: string
+  userId: string
   // A Public Access Token scoped to read this workflow's runs, minted on the
   // server (auth.createPublicToken) and handed down as a prop.
   accessToken: string
@@ -29,6 +30,7 @@ interface WorkflowRunsProviderProps {
 // its own socket.
 export function WorkflowRunsProvider({
   workflowId,
+  userId,
   accessToken,
   children,
 }: WorkflowRunsProviderProps) {
@@ -37,9 +39,10 @@ export function WorkflowRunsProvider({
     { accessToken }
   )
 
+  const deviceRuns = useRealtimeRunsWithTag<typeof runWorkflowTask>(`device:${workflowId}:${userId}`, { accessToken })
   const value = useMemo<WorkflowRunsContextValue>(
-    () => ({ runs, error }),
-    [runs, error]
+    () => ({ runs: [...runs, ...deviceRuns.runs], error: error ?? deviceRuns.error }),
+    [runs, error, deviceRuns.runs, deviceRuns.error]
   )
 
   return (
@@ -61,7 +64,7 @@ function useWorkflowRuns() {
 
 // A run is still producing steps while it's queued or executing.
 function isRunLive(run: WorkflowRun): boolean {
-  return run.status === "QUEUED" || run.status === "EXECUTING"
+  return run.status === "QUEUED" || run.status === "EXECUTING" || run.status === "WAITING"
 }
 
 // The steps of a run, wherever they live. Prefer the run's final output steps

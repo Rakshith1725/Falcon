@@ -119,3 +119,24 @@ If only `workflows` exists, run this in that session and refresh **Devices** aft
 A fresh database initialized from a full schema migration may already contain all three device tables. Skip the standalone migration in that case. If only some device tables exist, inspect the schema before applying any migration.
 
 To verify the store locally, use Node 24 with PostgreSQL tools (`initdb`, `pg_ctl`, `psql`) on PATH and run `node --test tests/device-pairing.test.mjs`. The suite creates and removes a disposable loopback cluster.
+
+## Run an editor workflow on a paired device
+
+The dashboard and Trigger worker must run the same revision and use the same Falcon database and Trigger environment. For a dedicated test database already containing the pairing tables, apply `lib/db/migrations/0001_device_execution.sql` in one transaction. Databases managed by the Drizzle migration journal can use the journaled migration. Device selection requires a worker with outbound database access.
+
+1. On the Windows machine, start the dedicated Falcon Chrome profile using the loopback launch command above. Sign in to a harmless test portal with a visible heading. Use Node 24 and supply `GOOGLE_API_KEY` locally to the companion process. Model-assisted extraction sends page context to Gemini.
+2. Open an interactive Windows terminal and run the following, substituting the dashboard and the exact test portal origin. Type **ALLOW** locally. The terminal displays **S** and **Ctrl+C** as Stop controls before it starts polling. Run the companion without `-TestOrigin` for presence-only mode.
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\companion\falcon.ps1 -Origin https://YOUR-FALCON-HOST -TestOrigin https://YOUR-TEST-PORTAL
+   ```
+
+3. In the hosted editor, connect **Start → Open URL → Extract**. Set Open URL to the signed-in page on the approved origin and Extract to **Return the signed-in h1 heading verbatim**. Select the named online device and click **Run**. For cloud execution, select **Browserbase cloud**. The **Local development worker** option requires the existing development-only LOCAL configuration.
+4. Watch a separate workflow tab open on the Windows machine. Under the run console select the Extract step. The inspector's `extraction` value should match the visible signed-in heading. The workflow tab closes on normal completion and the Falcon profile stays open.
+5. Start another run and press **S** in the Windows terminal during Open URL. Confirm Extract produces no result, Chrome stays open, and the device becomes unavailable for execution. Restart and approve the companion again. Only a newly submitted run should execute.
+
+The worker sends one step at a time and waits on a Trigger token. An armed companion must poll within ten seconds. Initial reservations expire after 45 seconds and each command has a 90-second deadline. A lost connection ends the local session. An interrupted workflow tab can be closed manually.
+
+### Local checks
+
+Run `node --test tests/device-pairing.test.mjs` for the disposable PostgreSQL command and ownership tests. With `FALCON_TEST_CHROME` set to the Chrome executable, `node --test tests/workflow-browser.test.mjs` exercises the real browser subprocess and signed-in heading using a simulated coordinator and Gemini response. Set `FALCON_TEST_DEVICE_MODEL=1` and supply a developer key to exercise the companion's real model call. The two-machine acceptance check is steps 1–5 above, with the dashboard and worker hosted and Chrome on a separate Windows machine.

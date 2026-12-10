@@ -1,5 +1,5 @@
 # Run with Windows PowerShell. The credential locker belongs to the current Windows user.
-param([Parameter(Mandatory)][uri] $Origin)
+param([Parameter(Mandatory)][uri] $Origin, [string] $TestOrigin)
 $ErrorActionPreference = 'Stop'
 if (!$Origin.IsAbsoluteUri -or $Origin.Scheme -ne 'https' -or $Origin.UserInfo -or
     $Origin.AbsolutePath -ne '/' -or $Origin.Query -or $Origin.Fragment) {
@@ -41,6 +41,17 @@ if (!$credential) {
     }
 }
 $credential.RetrievePassword()
+if ($TestOrigin) {
+    Write-Host "Allow read-only workflow extraction from $TestOrigin using this Falcon Chrome profile?"
+    if ((Read-Host 'Type ALLOW to arm. Press S in the companion to stop') -cne 'ALLOW') { return }
+    try {
+        $env:FALCON_DEVICE_TOKEN = $credential.Password
+        & node --experimental-strip-types (Join-Path $PSScriptRoot 'execute.mjs') $base $TestOrigin
+    } finally {
+        Remove-Item Env:FALCON_DEVICE_TOKEN -ErrorAction SilentlyContinue
+    }
+    return
+}
 Write-Host "Sending presence to $base. Press Ctrl+C to stop."
 while ($true) {
     try {

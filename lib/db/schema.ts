@@ -44,3 +44,17 @@ export const pairingLimits = pgTable("device_pairing_limits", {
   resetsAt: timestamp("resets_at", { withTimezone: true }).notNull(),
   attempts: integer("attempts").notNull(),
 })
+
+export const deviceExecution = pgTable("device_execution", {
+  deviceId: uuid("device_id").primaryKey().references(() => devices.id),
+  sessionId: uuid("session_id").notNull(),
+  seenAt: timestamp("seen_at", { withTimezone: true }).notNull(),
+  runId: uuid("run_id").unique(),
+  deadline: timestamp("deadline", { withTimezone: true }),
+  stepId: text("step_id"),
+  claimId: uuid("claim_id"),
+  waitId: text("wait_id"),
+  command: jsonb("command"),
+  result: jsonb("result"),
+  state: text("state").notNull().default("idle"),
+})

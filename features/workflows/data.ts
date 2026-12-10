@@ -15,10 +15,13 @@ export async function saveWorkflowGraph({
 }) {
   const problems = validateGraph(graph)
   if (problems.length > 0) throw new Error(problems.join(" "))
-  await db
+  const [saved] = await db
     .update(workflows)
     .set({ graph, updatedAt: new Date() })
     .where(and(eq(workflows.id, id), eq(workflows.orgId, orgId)))
+    .returning({ name: workflows.name })
+  if (!saved) throw new Error("Workflow not found")
+  return saved
 }
 
 export function listWorkflows(orgId: string) {
