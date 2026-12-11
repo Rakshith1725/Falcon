@@ -11,7 +11,9 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { deviceStore } from "../features/devices/store.ts"
-import { executionStore, freezeRun } from "../features/devices/execution.ts"
+import { acceptResult, executionStore, freezeRun } from "../features/devices/execution.ts"
+import { serveDevice } from "../companion/session.mjs"
+import { EventEmitter } from "node:events"
 import { randomUUID } from "node:crypto"
 
 const exec = promisify(execFile)
@@ -189,7 +191,8 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
     const claim = (await api.poll(token, session)).command
     assert.deepEqual(claim.command, command)
     assert.equal((await api.poll(token, session)).command, undefined)
-    const result = (credential, s, r, step, lease) => api.answer(credential, s, r, step, lease, "Account")
+    const operation = randomUUID()
+    const result = (credential, s, r, step, lease) => api.answer(credential, s, r, step, lease, operation, "Account")
     for (const wrong of otherTokens) assert.equal(await result(wrong, session, run, "open", claim.claim), undefined)
     assert.equal(await result(token, randomUUID(), run, "open", claim.claim), undefined)
     assert.equal(await result(token, session, randomUUID(), "open", claim.claim), undefined)
@@ -211,6 +214,87 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
     await query("UPDATE device_execution SET seen_at=now()-interval '11 seconds'")
     assert.equal(await api.poll(token, next), null)
     assert.equal((await api.targets(alice))[0].status, "offline")
+  })
+  await t.test("recover the accepted result after both token failure and a lost HTTP acknowledgement", async () => {
+    const api = executionStore(query)
+    const session = randomUUID(), run = randomUUID()
+    const sibling = await store.pair(await store.issue(alice, "Shared Org", "Sibling PC"), true)
+    const stop = new AbortController()
+    const worker = new EventEmitter()
+    let extracts = 0, completions = 0, taskOutput, submission
+    const sent = []
+    const completed = new Set()
+    worker.kill = () => {}
+    worker.send = ({ command }) => {
+      if (command.type === "extract") extracts++
+      worker.emit("message", { text: command.type === "extract" ? "Portal heading" : "Title" })
+    }
+    async function complete(id) {
+      if (id === "extract-token") {
+        completions++
+        if (completions === 1) throw new Error("token service unavailable")
+      }
+      if (completed.has(id)) throw new Error("already completed")
+      completed.add(id)
+      // Simulate the waiting task waking and consuming the real stored result.
+      if (id === "open-token") {
+        await api.result(run, "open")
+        await api.dispatch(run, "extract", { type: "extract", value: "Read heading" }, "extract-token")
+      } else {
+        taskOutput = await api.result(run, "extract")
+        await api.release(run)
+      }
+      return { success: true }
+    }
+    const receive = (credential, data) => acceptResult(credential, data, api, complete, async id =>
+      completed.has(id) ? { status: "COMPLETED", output: { received: true } } : { status: "WAITING" })
+    await serveDevice({ origin: "https://test.invalid", signal: stop.signal, launch: () => worker,
+      post: async (action, body) => {
+        if (action === "connect") {
+          assert.ok(await api.connect(token, session))
+          await api.reserve(alice, device.id, run)
+          await api.dispatch(run, "open", { type: "open-url", value: "https://test.invalid" }, "open-token")
+        }
+        if (action === "poll") return api.poll(token, session)
+        if (action !== "result") return
+        const data = { ...body, session }
+        const response = await receive(token, data)
+        if (data.step !== "extract") { assert.equal(response.status, 204); return }
+        submission = data
+        sent.push({ operation: data.operation, status: response.status })
+        if (sent.length === 1) {
+          assert.equal(await api.result(run, "extract"), "Portal heading")
+          throw Object.assign(new Error("temporarily unavailable"), { status: response.status })
+        }
+        if (sent.length === 2) throw new TypeError("lost response")
+        stop.abort()
+      } })
+    assert.equal(extracts, 1)
+    assert.equal(taskOutput, "Portal heading")
+    assert.deepEqual(sent.map(s => s.status), [503, 204, 204])
+    assert.equal(new Set(sent.map(s => s.operation)).size, 1)
+    for (const wrong of [...otherTokens, sibling.token])
+      assert.equal((await receive(wrong, submission)).status, 409)
+    for (const patch of [{text:"Different"}, {operation:randomUUID()}, {run:randomUUID()},
+      {step:"open"}, {claim:randomUUID()}, {session:randomUUID()}])
+      assert.equal((await receive(token, { ...submission, ...patch })).status, 409)
+    assert.equal(completions, 3, "rejected retries must never wake the task")
+    assert.equal((await receive(token, submission)).status, 204, "valid receipt still works after rejected retries")
+    await api.reserve(alice, device.id, run)
+    await api.dispatch(run, "short", { type: "extract", value: "h1" }, "short-token")
+    await query("UPDATE device_execution SET deadline=now()+interval '2 seconds' WHERE run_id=$1", [run])
+    const { command } = await api.poll(token, session)
+    const short = { ...submission, step: "short", operation: randomUUID(), claim: command.claim }
+    const originalDeadline = command.deadline
+    const finish = async () => ({ success: true })
+    const shortPost = () => acceptResult(token, short, api, finish, async () => ({ status: "WAITING" }))
+    assert.equal((await shortPost()).status, 204)
+    assert.equal((await shortPost()).status, 204)
+    assert.equal((await query("SELECT deadline FROM device_execution WHERE run_id=$1", [run]))[0].deadline, originalDeadline)
+    await query("SELECT pg_sleep_until($1::timestamptz)", [originalDeadline])
+    assert.ok(await api.poll(token, session), "session remains authenticated and live")
+    assert.equal((await shortPost()).status, 409)
+    await api.disconnect(token, session)
   })
   await store.revoke(alice, device.id)
   assert.equal(await store.heartbeat(token), false)

@@ -1,6 +1,8 @@
 import { serveDevice } from "./session.mjs"
 import { randomUUID } from "node:crypto"
 
+import { executionPost } from "./transport.mjs"
+
 import { approvedOrigin } from "./browser.mjs"
 
 const [base, input] = process.argv.slice(2)
@@ -17,22 +19,8 @@ if (
     "Execution requires an interactive terminal, paired HTTPS dashboard and local GOOGLE_API_KEY."
   )
 }
-const session = randomUUID()
 const endpoint = new URL("/api/companion/execution", base)
-async function post(action, data = {}) {
-  const response = await fetch(endpoint, {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.timeout(4500),
-    headers: {
-      authorization: "Bearer " + credential,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ action, session, ...data }),
-  })
-  if (!response.ok) throw new Error("Session unavailable")
-  if (action === "poll") return response.json()
-}
+const post = executionPost(endpoint, credential, randomUUID())
 
 const stop = new AbortController()
 console.log(

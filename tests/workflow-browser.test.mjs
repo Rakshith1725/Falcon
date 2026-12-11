@@ -48,6 +48,31 @@ function setEnv(t, values) {
   }
 }
 
+test("a persistently unavailable result endpoint exhausts three attempts and detaches", async () => {
+  const worker = new EventEmitter()
+  const submissions = []
+  let executed = 0, detached = 0
+  worker.send = () => { executed++; worker.emit("message", { text: "Title" }) }
+  worker.kill = () => { detached++ }
+  const stop = new AbortController()
+  await assert.rejects(serveDevice({
+    origin: "https://test.invalid", signal: stop.signal, launch: () => worker,
+    post: async (action, body, signal) => {
+      if (action === "poll") return { run: "run", command: { run: "run", step: "open", claim: "claim",
+        command: { type: "open-url" }, deadline: new Date(Date.now() + 90000).toISOString() } }
+      if (action === "result") {
+        assert.ok(signal instanceof AbortSignal)
+        submissions.push(body.operation)
+        throw Object.assign(new Error("Unavailable"), { status: 503 })
+      }
+    },
+  }), /Unavailable/)
+  assert.equal(executed, 1)
+  assert.equal(detached, 1)
+  assert.equal(submissions.length, 3)
+  assert.equal(new Set(submissions).size, 1)
+})
+
 test("local browser access is limited to the configured development organization and loopback origin", async (t) => {
   setEnv(t, {
     BROWSER_MODE: "LOCAL",

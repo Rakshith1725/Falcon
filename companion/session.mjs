@@ -1,4 +1,5 @@
 import { fork } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 
 export function startBrowser() {
@@ -37,7 +38,21 @@ export async function serveDevice({
       }
       if (answer && pending) {
         const { run, step, claim } = pending
-        await post("result", { run, step, claim, text: answer.text })
+        const submission = { run, step, claim, operation: randomUUID(), text: answer.text }
+        const until = Math.min(expires, lastPoll + 9500, Date.now() + 6500)
+        for (let attempt = 1; ; attempt++) {
+          signal.throwIfAborted()
+          const remaining = until - Date.now()
+          if (remaining <= 0) throw new Error("Result deadline elapsed")
+          const request = AbortSignal.any([signal, AbortSignal.timeout(Math.min(2000, remaining))])
+          try {
+            await post("result", submission, request)
+            break
+          } catch (error) {
+            if (attempt >= 3 || (error.status && error.status < 500) || Date.now() + 150 >= until) throw error
+            await sleep(150, undefined, { signal })
+          }
+        }
         if (signal.aborted) break
         const done = pending.command.type === "extract" || answer.text === null
         pending = answer = undefined

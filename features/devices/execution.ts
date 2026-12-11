@@ -52,6 +52,9 @@ export function executionStore(query: Query) {
     createHash("sha256").update(token).digest("hex")
   const authorized = `device_id = (${device}) AND session_id = $2`
   const active = `${live} AND deadline > now()`
+  // Keep only receipts when advancing the slot. Page text is needed only
+  // by the task for the current step. Older scalar results predate receipts.
+  const receiptsOnly = "CASE WHEN jsonb_typeof(result)='object' THEN result - 'text' END"
 
   async function connect(token: string, session: string) {
     const rows = await query(
@@ -76,7 +79,7 @@ export function executionStore(query: Query) {
   async function reserve(owner: DeviceOwner, deviceId: string, run: string) {
     const rows = await query(
       `UPDATE device_execution e SET run_id=$4, state='reserved', step_id=NULL,
-      deadline=now()+interval '45 seconds', command=NULL, result=NULL, wait_id=NULL, claim_id=NULL
+      deadline=now()+interval '45 seconds', command=NULL, result=${receiptsOnly}, wait_id=NULL, claim_id=NULL
       FROM devices d WHERE d.id=e.device_id AND d.id=$3 AND d.user_id=$1 AND d.org_id=$2
       AND d.token_hash IS NOT NULL AND ${live} AND (run_id IS NULL OR deadline <= now()) RETURNING e.device_id`,
       [owner.userId, owner.orgId, deviceId, run]
@@ -94,7 +97,7 @@ export function executionStore(query: Query) {
   ) {
     const rows = await query(
       `UPDATE device_execution SET step_id=$2, command=$3::jsonb, wait_id=$4,
-      claim_id=$5, state='queued', result=NULL, deadline=now()+interval '90 seconds'
+      claim_id=$5, state='queued', result=${receiptsOnly}, deadline=now()+interval '90 seconds'
       WHERE run_id=$1 AND state IN ('reserved','answered') AND ${active} RETURNING device_id`,
       [run, step, JSON.stringify(command), waitId, randomUUID()]
     )
@@ -124,20 +127,37 @@ export function executionStore(query: Query) {
     run: string,
     step: string,
     claim: string,
+    operation: string,
     result: string | null
   ) {
+    const signature = hash(JSON.stringify([run, step, claim, operation, result]))
     const [row] = await query(
-      `UPDATE device_execution SET result=$6::jsonb, state='answered'
-      WHERE ${authorized} AND run_id=$3 AND step_id=$4 AND claim_id=$5 AND ${active}
-      AND (state='claimed' OR (state='answered' AND result=$6::jsonb))
+      `UPDATE device_execution SET result=jsonb_build_object('text', $6::jsonb, 'receipts',
+        COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(result->'receipts')
+          WHERE (value->>'deadline')::timestamptz > now()), '{}'::jsonb)
+        || jsonb_build_object($5::text, jsonb_build_object('signature',$7::text,'wait',wait_id,'deadline',deadline))),
+        state='answered'
+      WHERE ${authorized} AND run_id=$3 AND step_id=$4 AND claim_id=$5::uuid AND ${active}
+      AND state='claimed'
       RETURNING wait_id`,
-      [hash(token), session, run, step, claim, JSON.stringify(result)]
+      [hash(token), session, run, step, claim, JSON.stringify(result), signature]
     )
-    return row?.wait_id as string | undefined
+    if (row) return row.wait_id as string
+    // A task may already have consumed the answer and advanced or released
+    // the slot before the companion receives its HTTP acknowledgement.
+    const [receipt] = await query(
+      `SELECT entry->>'wait' AS wait_id FROM device_execution
+       CROSS JOIN LATERAL (SELECT result->'receipts'->$3::text AS entry) receipt
+       WHERE ${authorized} AND ${live} AND entry->>'signature'=$4
+         AND (entry->>'deadline')::timestamptz > now()`,
+      [hash(token), session, claim, signature]
+    )
+    return receipt?.wait_id as string | undefined
   }
   async function result(run: string, step: string) {
     const [row] = await query(
-      `SELECT result FROM device_execution WHERE run_id=$1 AND step_id=$2
+      `SELECT CASE WHEN jsonb_typeof(result)='object' THEN result->'text' ELSE result END AS result
+      FROM device_execution WHERE run_id=$1 AND step_id=$2
       AND state='answered' AND ${active}`,
       [run, step]
     )
@@ -156,7 +176,7 @@ export function executionStore(query: Query) {
   }
   async function release(run: string) {
     await query(
-      `UPDATE device_execution SET run_id=NULL, state='idle', command=NULL, result=NULL, wait_id=NULL
+      `UPDATE device_execution SET run_id=NULL, state='idle', command=NULL, result=${receiptsOnly}, wait_id=NULL
       WHERE run_id=$1`,
       [run]
     )
@@ -172,4 +192,37 @@ export function executionStore(query: Query) {
     disconnect,
     release,
   }
+}
+
+type ResultPost = {
+  session: string
+  run: unknown
+  step: unknown
+  claim: unknown
+  operation: unknown
+  text: unknown
+}
+
+export async function acceptResult(
+  token: string,
+  data: ResultPost,
+  store: ReturnType<typeof executionStore>,
+  complete: (id: string) => Promise<{ success: boolean }>,
+  retrieve: (id: string) => Promise<{ status: string; output?: { received?: boolean } }>
+) {
+  if (!isId(data.session) || !isId(data.run) || !isId(data.claim) || !isId(data.operation) ||
+      typeof data.step !== "string" ||
+      !(data.text === null || (typeof data.text === "string" && data.text.length <= 4096))) {
+    return new Response(null, { status: 400 })
+  }
+  const id = await store.answer(token, data.session, data.run, data.step, data.claim, data.operation, data.text)
+  if (!id) return new Response(null, { status: 409 })
+  try {
+    if ((await complete(id)).success) return new Response(null, { status: 204 })
+  } catch {
+    // The completion request itself can lose its response.
+  }
+  const saved = await retrieve(id).catch(() => undefined)
+  const received = saved?.status === "COMPLETED" && saved.output?.received === true
+  return new Response(null, { status: received ? 204 : 503 })
 }

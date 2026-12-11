@@ -1,6 +1,6 @@
 import { wait } from "@trigger.dev/sdk"
 import { executions } from "@/features/devices/execution-server"
-import { isId } from "@/features/devices/execution"
+import { acceptResult, isId } from "@/features/devices/execution"
 
 export async function POST(request: Request) {
   const token = request.headers
@@ -22,28 +22,9 @@ export async function POST(request: Request) {
         : conflict()
     }
     case "result": {
-      if (
-        !isId(data.run) ||
-        !isId(data.claim) ||
-        typeof data.step !== "string" ||
-        !(
-          data.text === null ||
-          (typeof data.text === "string" && data.text.length <= 4096)
-        )
-      ) {
-        return new Response(null, { status: 400 })
-      }
-      const id = await executions.answer(
-        token,
-        data.session,
-        data.run,
-        data.step,
-        data.claim,
-        data.text
-      )
-      if (!id) return conflict()
-      await wait.completeToken(id, { received: true })
-      return new Response(null, { status: 204 })
+      return acceptResult(token, data, executions,
+        id => wait.completeToken(id, { received: true }, { retry: { maxAttempts: 1 } }),
+        id => wait.retrieveToken<{ received?: boolean }>(id, { retry: { maxAttempts: 1 } }))
     }
     case "stop": {
       const id = await executions.disconnect(token, data.session)
