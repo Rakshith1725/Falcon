@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtemp, rm } from "node:fs/promises"
-import { createServer } from "node:net"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { connect, createServer } from "node:net"
+import { WebSocketServer, createWebSocketStream } from "ws"
+import { readMigrationFiles } from "drizzle-orm/migrator"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -14,7 +16,7 @@ import { randomUUID } from "node:crypto"
 
 const exec = promisify(execFile)
 const migration = fileURLToPath(new URL("../lib/db/migrations/0001_device_pairing.sql", import.meta.url))
-const executionMigration = fileURLToPath(new URL("../lib/db/migrations/0001_device_execution.sql", import.meta.url))
+const executionMigration = fileURLToPath(new URL("../lib/db/migrations/standalone/device_execution.sql", import.meta.url))
 
 test("the submitted graph and target survive subsequent editor changes", () => {
   const types = ["start", "open-url", "extract"]
@@ -64,7 +66,8 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
     const child = spawn("psql", [...args, ...variables, "-qA", "-F", "\t", "-P", "footer=off", "-P", "null=(null)"], options)
     const closed = once(child, "close")
     child.stderr.resume()
-    child.stdin.end(statement.replace(/\$(\d+)/g, ":'v$1'") + ";\n")
+    const values = params.map((_, i) => `:'v${i + 1}'`).join(",")
+    child.stdin.end(params.length ? `PREPARE fixture AS ${statement};\nEXECUTE fixture(${values});\n` : statement + ";\n")
     let output = ""
     for await (const chunk of child.stdout) output += chunk
     assert.equal((await closed)[0], 0, "fixture SQL failed")
@@ -80,7 +83,58 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
   assert.equal(await store.list(alice), null)
   await exec("psql", [...args, "-f", migration], options)
   assert.deepEqual(await store.list(alice), [])
-  await exec("psql", [...args, "-f", executionMigration], options)
+  await t.test("journaled and standalone migration paths", async () => {
+    const [baseline] = readMigrationFiles({ migrationsFolder: fileURLToPath(new URL("../lib/db/migrations", import.meta.url)) })
+    await query(baseline.sql.find(statement => statement.includes('CREATE TABLE "workflows"')))
+    const proxy = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+    await once(proxy, "listening")
+    proxy.on("connection", ws => {
+      const wire = createWebSocketStream(ws)
+      const pg = connect(Number(port), "127.0.0.1")
+      wire.pipe(pg).pipe(wire)
+      wire.on("error", () => pg.destroy())
+      wire.on("close", () => pg.destroy())
+      pg.on("error", () => wire.destroy())
+    })
+    const url = `postgres://fixture@127.0.0.1:${port}/postgres?sslmode=disable`
+    async function migrate() {
+      const opts = { ...options, timeout: 20000, env: { ...options.env,
+        DATABASE_URL: url, DATABASE_URL_UNPOOLED: url, FIXTURE_PROXY_PORT: String(proxy.address().port) } }
+      try {
+        await exec(process.execPath, ["--import", "./tests/fixtures/local-neon.mjs",
+          "./node_modules/drizzle-kit/bin.cjs", "migrate"], opts)
+        return 0
+      } catch (error) {
+        return error.code
+      }
+    }
+    try {
+      await migrate()
+      assert.ok(/relation "device_pairings" already exists/i.test(await readFile(join(dir, "postgres.log"), "utf8")),
+        "disposable PostgreSQL should reject the unrecorded baseline")
+      assert.deepEqual(await query("SELECT to_regclass('public.device_execution') AS name"), [{name:null}])
+      for (let i = 0; i < 2; i++) await exec("psql", [...args, "-f", executionMigration], options)
+      const columns = () => query("SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='device_execution' ORDER BY ordinal_position")
+      const standaloneColumns = await columns()
+      assert.equal(standaloneColumns.length, 11)
+      await query("DROP TABLE device_execution")
+      await query("INSERT INTO drizzle.__drizzle_migrations (hash,created_at) VALUES ($1,$2)", [baseline.hash, String(baseline.folderMillis)])
+      assert.equal(await migrate(), 0)
+      assert.equal((await query("SELECT to_regclass('public.device_execution') AS name"))[0].name, "device_execution")
+      assert.equal((await query("SELECT count(*) AS n FROM drizzle.__drizzle_migrations"))[0].n, "2")
+      assert.deepEqual(await columns(), standaloneColumns)
+      // A journal ahead of the schema is also possible. The normal CLI does
+      // not reconcile the missing physical table in that case.
+      await query("DROP TABLE device_execution")
+      assert.equal(await migrate(), 0)
+      assert.deepEqual(await columns(), [])
+      await exec("psql", [...args, "-f", executionMigration], options)
+      assert.deepEqual(await columns(), standaloneColumns)
+    } finally {
+      for (const ws of proxy.clients) ws.terminate()
+      await new Promise(resolve => proxy.close(resolve))
+    }
+  })
   const issue = () => store.issue(alice, "Shared Org", "Fixture PC")
   const expired = await issue()
   await query("UPDATE device_pairings SET expires_at = now()")
