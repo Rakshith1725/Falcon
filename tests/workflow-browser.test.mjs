@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { fork, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { EventEmitter, once } from "node:events"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -10,13 +10,14 @@ import { test } from "node:test"
 import { runInNewContext } from "node:vm"
 import html from "next/dist/compiled/node-html-parser/index.js"
 import { setTimeout as delay } from "node:timers/promises"
-import { createWorkflowBrowser } from "../features/workflows/lib/workflow-browser.ts"
+import { attachCompanionBrowser, createWorkflowBrowser } from "../features/workflows/lib/workflow-browser.ts"
 import { openUrl } from "../features/workflows/nodes/open-url.ts"
 import { act } from "../features/workflows/nodes/act.ts"
 import { observe } from "../features/workflows/nodes/observe.ts"
 import { extract } from "../features/workflows/nodes/extract.ts"
 import { openWorkflowTab, readHeading } from "../companion/browser.mjs"
 import { serveDevice } from "../companion/session.mjs"
+import { WebSocketServer } from "ws"
 
 const org = "fixture-org"
 const fixturePage = await readFile(new URL("./fixtures/signed-in.html", import.meta.url), "utf8")
@@ -163,6 +164,47 @@ test("rejected discovery responses cannot redirect the worker or supply a remote
   )
 })
 
+test("only the debugger belonging to the dedicated Falcon profile is accepted", async t => {
+  const root = await mkdtemp(join(tmpdir(), "falcon-profile-check-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const profile = join(root, "FalconChrome")
+  await mkdir(profile)
+  const browserPath = "/devtools/browser/" + randomUUID()
+  let port, args
+  const calls = []
+  const server = createServer((_req, res) => res.end(JSON.stringify({
+    webSocketDebuggerUrl: `ws://127.0.0.1:${port}${browserPath}`,
+  })))
+  const ws = new WebSocketServer({ server, path: browserPath })
+  ws.on("connection", client => client.on("message", bytes => {
+    const { method, id } = JSON.parse(bytes)
+    calls.push(method)
+    client.send(JSON.stringify(args ? { id, result: { arguments: args } } : { id, error: {} }))
+  }))
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  port = server.address().port
+  t.after(() => { ws.close(); server.close() })
+  await writeFile(join(profile, "DevToolsActivePort"), port + "\n" + browserPath)
+  setEnv(t, { LOCALAPPDATA: root, CHROME_CDP_URL: undefined, GOOGLE_API_KEY: undefined })
+  const flags = ["--enable-automation", "--remote-debugging-address=127.0.0.1"]
+  args = [...flags, "--user-data-dir=" + profile]
+  const browser = await attachCompanionBrowser()
+  await browser.close()
+  args = [...flags, "--user-data-dir=" + root]
+  await assert.rejects(openWorkflowTab("https://test.invalid", "https://test.invalid/account"), /Cannot verify/)
+  args = undefined
+  await assert.rejects(attachCompanionBrowser(), /Cannot verify/)
+  args = ["--enable-automation", "--remote-debugging-address=0.0.0.0", "--user-data-dir=" + profile]
+  await assert.rejects(attachCompanionBrowser(), /Cannot verify/)
+  process.env.CHROME_CDP_URL = `http://example.invalid:${port}`
+  await assert.rejects(attachCompanionBrowser(), /Cannot verify/)
+  delete process.env.CHROME_CDP_URL
+  await writeFile(join(profile, "DevToolsActivePort"), port + "\n/devtools/browser/stale")
+  await assert.rejects(attachCompanionBrowser(), /Cannot verify/)
+  assert.deepEqual(calls, Array(4).fill("Browser.getBrowserCommandLine"))
+})
+
 test(
   "two attachments reuse an existing authenticated Chrome session",
   { skip: !process.env.FALCON_TEST_CHROME },
@@ -197,11 +239,14 @@ test(
     await once(server, "listening")
     t.after(() => server.close())
     const origin = `http://127.0.0.1:${server.address().port}`
-    const profile = await mkdtemp(join(tmpdir(), "falcon-chrome-test-"))
+    const root = await mkdtemp(join(tmpdir(), "falcon-chrome-test-"))
+    const profile = join(root, "FalconChrome")
+    setEnv(t, { LOCALAPPDATA: root })
     const child = spawn(
       process.env.FALCON_TEST_CHROME,
       [
         "--headless=new",
+        "--enable-automation",
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
@@ -216,7 +261,7 @@ test(
     t.after(async () => {
       child.kill()
       await closed
-      await rm(profile, {
+      await rm(root, {
         recursive: true,
         force: true,
         maxRetries: 5,

@@ -1,4 +1,5 @@
 import { LLMClient, Stagehand } from "@browserbasehq/stagehand"
+import { verifiedCompanionDebugger } from "../../../companion/profile.mjs"
 
 const model = "google/gemini-3.5-flash-lite"
 
@@ -101,9 +102,9 @@ async function attachLocalBrowser(companion: boolean) {
     )
   }
 
-  const cdpUrl = await discoverChrome(
-    process.env.CHROME_CDP_URL ?? "http://127.0.0.1:9222"
-  )
+  const cdpUrl = companion
+    ? await verifiedCompanionDebugger(discoverChrome)
+    : await discoverChrome(process.env.CHROME_CDP_URL ?? "http://127.0.0.1:9222")
   return new Stagehand({
     env: "LOCAL",
     localBrowserLaunchOptions: { cdpUrl },

@@ -126,7 +126,17 @@ The dashboard and Trigger worker must run the same revision and use the same Fal
 
 Run `npm run db:migrate` for a fresh database or a database with the baseline recorded in `drizzle.__drizzle_migrations`. The CLI uses the recorded migration timestamp. On a development database with the four baseline tables created outside that journal, it attempts to recreate them. For this specific layout, review and run `psql -X -v ON_ERROR_STOP=1 -f lib/db/migrations/standalone/device_execution.sql` against your dedicated database using your usual libpq connection settings. The script applies the journaled execution DDL in a transaction if the table is absent. Rerunning skips an existing table. This path leaves Drizzle's migration history untouched.
 
-1. On the Windows machine, start the dedicated Falcon Chrome profile using the loopback launch command above. Sign in to a harmless test portal with a visible heading. The companion requires Node 24 and reads the first `h1` directly from the approved document. A missing or empty heading fails the step. Model keys are unnecessary.
+1. On the Windows machine, close any existing **FalconChrome** window, then launch the dedicated profile from Git Bash using the following commands. Adjust the executable path for your Chrome installation. Sign in to a harmless test portal with a visible heading. The companion requires Node 24 and reads the first `h1` directly from the approved document. A missing or empty heading fails the step. Model keys are unnecessary.
+
+   ```bash
+   unset CHROME_CDP_URL
+   chrome='/c/Program Files/Google/Chrome/Application/chrome.exe'
+   profile="$(cygpath -aw "$LOCALAPPDATA/FalconChrome")"
+   "$chrome" --enable-automation --remote-debugging-address=127.0.0.1 \
+     --remote-debugging-port=0 "--user-data-dir=$profile" &
+   ```
+
+   Chrome writes its chosen port and browser WebSocket path to the profile's `DevToolsActivePort` file. The companion matches both against loopback discovery, asks that browser for its command line, checks its profile directory and debugging address, and hands the same browser WebSocket URL to Stagehand. A failed check stops the step before a tab opens.
 2. Open an interactive Windows terminal and run the following, substituting the dashboard and the exact test portal origin. Type **ALLOW** locally. The terminal displays **S** and **Ctrl+C** as Stop controls before it starts polling. Run the companion without `-TestOrigin` for presence-only mode.
 
    ```powershell

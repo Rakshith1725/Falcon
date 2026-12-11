@@ -1,5 +1,6 @@
 import { attachCompanionBrowser } from "../features/workflows/lib/workflow-browser.ts"
 import { openUrl } from "../features/workflows/nodes/open-url.ts"
+import { ProfileVerificationError } from "./profile.mjs"
 
 class DeviceReadError extends Error {}
 
@@ -105,7 +106,7 @@ if (process.send) {
       try {
         await tab?.close()
       } finally {
-        const explain = error instanceof DeviceReadError
+        const explain = error instanceof DeviceReadError || error instanceof ProfileVerificationError
         process.send({ text: null, notice: explain ? error.message : undefined })
       }
     }
