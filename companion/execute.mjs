@@ -1,7 +1,6 @@
 import { serveDevice } from "./session.mjs"
 import { randomUUID } from "node:crypto"
-
-import { executionPost } from "./transport.mjs"
+import { executionExitCode, executionPost } from "./transport.mjs"
 
 import { approvedOrigin } from "./browser.mjs"
 
@@ -34,11 +33,11 @@ process.on("SIGINT", () => stop.abort())
 process.on("SIGTERM", () => stop.abort())
 try {
   await serveDevice({ post, origin, signal: stop.signal })
-} catch {
-  console.error(
+} catch (error) {
+  process.exitCode = executionExitCode(error)
+  if (process.exitCode !== 41) console.error(
     "Device execution stopped. Check the connection and restart locally to arm again."
   )
-  process.exitCode = 1
 } finally {
   process.stdin.setRawMode(false)
   process.stdin.pause()

@@ -92,6 +92,8 @@ export async function serveDevice({
   } finally {
     signal.removeEventListener("abort", disconnectBrowser)
     disconnectBrowser()
-    await post("stop").catch(() => {})
+    await post("stop").catch(error => {
+      if (error.status === 401) throw error
+    })
   }
 }

@@ -141,4 +141,4 @@ The worker sends one step at a time and waits on a Trigger token. An armed compa
 
 ### Local checks
 
-Run `node --test tests/device-pairing.test.mjs` for the disposable PostgreSQL migration, command, handoff and ownership tests. With `FALCON_TEST_CHROME` set to the Chrome executable, `node --test tests/workflow-browser.test.mjs` also exercises a disposable Chrome profile and signed-in heading using a simulated coordinator. The two-machine acceptance check is steps 1–5 above, with the dashboard and worker hosted and Chrome on a separate Windows machine.
+Run `node --test tests/device-pairing.test.mjs` for the disposable PostgreSQL migration, command, handoff and ownership tests. Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/execution-credential.test.ps1` for the mocked vault and HTTP checks. With `FALCON_TEST_CHROME` set to the Chrome executable, `node --test tests/workflow-browser.test.mjs` also exercises a disposable Chrome profile and signed-in heading using a simulated coordinator. The two-machine acceptance check is steps 1–5 above, with the dashboard and worker hosted and Chrome on a separate Windows machine.

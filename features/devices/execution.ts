@@ -55,6 +55,9 @@ export function executionStore(query: Query) {
   // Keep only receipts when advancing the slot. Page text is needed only
   // by the task for the current step. Older scalar results predate receipts.
   const receiptsOnly = "CASE WHEN jsonb_typeof(result)='object' THEN result - 'text' END"
+  async function authenticated(token: string) {
+    return (await query(device, [hash(token)])).length > 0
+  }
 
   async function connect(token: string, session: string) {
     const rows = await query(
@@ -182,6 +185,7 @@ export function executionStore(query: Query) {
     )
   }
   return {
+    authenticated,
     connect,
     targets,
     reserve,

@@ -1,6 +1,7 @@
 # Run with Windows PowerShell. The credential locker belongs to the current Windows user.
 param([Parameter(Mandatory)][uri] $Origin, [string] $TestOrigin)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'credential.ps1')
 if (!$Origin.IsAbsoluteUri -or $Origin.Scheme -ne 'https' -or $Origin.UserInfo -or
     $Origin.AbsolutePath -ne '/' -or $Origin.Query -or $Origin.Fragment) {
     throw 'Enter the HTTPS origin of your Falcon dashboard.'
@@ -44,12 +45,7 @@ $credential.RetrievePassword()
 if ($TestOrigin) {
     Write-Host "Allow read-only workflow extraction from $TestOrigin using this Falcon Chrome profile?"
     if ((Read-Host 'Type ALLOW to arm. Press S in the companion to stop') -cne 'ALLOW') { return }
-    try {
-        $env:FALCON_DEVICE_TOKEN = $credential.Password
-        & node --experimental-strip-types (Join-Path $PSScriptRoot 'execute.mjs') $base $TestOrigin
-    } finally {
-        Remove-Item Env:FALCON_DEVICE_TOKEN -ErrorAction SilentlyContinue
-    }
+    Start-FalconExecution $vault $credential $base $TestOrigin
     return
 }
 Write-Host "Sending presence to $base. Press Ctrl+C to stop."
@@ -58,8 +54,7 @@ while ($true) {
         $null = Invoke-Falcon 'heartbeat' "Bearer $($credential.Password)"
     } catch {
         if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 401) {
-            $vault.Remove($credential)
-            Write-Host 'Device unpaired. Start the companion again to pair.'
+            Remove-FalconCredential $vault $credential
             return
         }
         Write-Host 'Falcon is unreachable. Retrying in 15 seconds.'

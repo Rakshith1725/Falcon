@@ -297,6 +297,7 @@ test("pairing, ownership, presence and revocation in disposable Postgres", async
     await api.disconnect(token, session)
   })
   await store.revoke(alice, device.id)
+  assert.equal(await executionStore(query).authenticated(token), false)
   assert.equal(await store.heartbeat(token), false)
   assert.equal((await store.list(alice))[0].status, "revoked")
 })

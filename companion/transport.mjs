@@ -1,3 +1,6 @@
+// Exit status understood by the Windows Credential Locker owner (falcon.ps1).
+export const executionExitCode = error => error?.status === 401 ? 41 : 1
+
 export function executionPost(endpoint, credential, session) {
   return async (action, data = {}, signal) => {
     const response = await fetch(endpoint, {
