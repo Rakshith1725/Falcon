@@ -126,7 +126,7 @@ The dashboard and Trigger worker must run the same revision and use the same Fal
 
 Run `npm run db:migrate` for a fresh database or a database with the baseline recorded in `drizzle.__drizzle_migrations`. The CLI uses the recorded migration timestamp. On a development database with the four baseline tables created outside that journal, it attempts to recreate them. For this specific layout, review and run `psql -X -v ON_ERROR_STOP=1 -f lib/db/migrations/standalone/device_execution.sql` against your dedicated database using your usual libpq connection settings. The script applies the journaled execution DDL in a transaction if the table is absent. Rerunning skips an existing table. This path leaves Drizzle's migration history untouched.
 
-1. On the Windows machine, start the dedicated Falcon Chrome profile using the loopback launch command above. Sign in to a harmless test portal with a visible heading. Use Node 24 and supply `GOOGLE_API_KEY` locally to the companion process. Model-assisted extraction sends page context to Gemini.
+1. On the Windows machine, start the dedicated Falcon Chrome profile using the loopback launch command above. Sign in to a harmless test portal with a visible heading. The companion requires Node 24 and reads the first `h1` directly from the approved document. A missing or empty heading fails the step. Model keys are unnecessary.
 2. Open an interactive Windows terminal and run the following, substituting the dashboard and the exact test portal origin. Type **ALLOW** locally. The terminal displays **S** and **Ctrl+C** as Stop controls before it starts polling. Run the companion without `-TestOrigin` for presence-only mode.
 
    ```powershell
@@ -141,4 +141,4 @@ The worker sends one step at a time and waits on a Trigger token. An armed compa
 
 ### Local checks
 
-Run `node --test tests/device-pairing.test.mjs` for the disposable PostgreSQL migration, command, handoff and ownership tests. With `FALCON_TEST_CHROME` set to the Chrome executable, `node --test tests/workflow-browser.test.mjs` exercises the real browser subprocess and signed-in heading using a simulated coordinator and Gemini response. Set `FALCON_TEST_DEVICE_MODEL=1` and supply a developer key to exercise the companion's real model call. The two-machine acceptance check is steps 1–5 above, with the dashboard and worker hosted and Chrome on a separate Windows machine.
+Run `node --test tests/device-pairing.test.mjs` for the disposable PostgreSQL migration, command, handoff and ownership tests. With `FALCON_TEST_CHROME` set to the Chrome executable, `node --test tests/workflow-browser.test.mjs` also exercises a disposable Chrome profile and signed-in heading using a simulated coordinator. The two-machine acceptance check is steps 1–5 above, with the dashboard and worker hosted and Chrome on a separate Windows machine.

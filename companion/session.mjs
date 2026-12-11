@@ -37,6 +37,7 @@ export async function serveDevice({
         throw new Error("Device execution interrupted")
       }
       if (answer && pending) {
+        if (answer.notice) console.error(answer.notice)
         const { run, step, claim } = pending
         const submission = { run, step, claim, operation: randomUUID(), text: answer.text }
         const until = Math.min(expires, lastPoll + 9500, Date.now() + 6500)

@@ -1,6 +1,21 @@
 import { attachCompanionBrowser } from "../features/workflows/lib/workflow-browser.ts"
 import { openUrl } from "../features/workflows/nodes/open-url.ts"
-import { extract } from "../features/workflows/nodes/extract.ts"
+
+class DeviceReadError extends Error {}
+
+export async function readHeading(page, origin, instruction) {
+  const supported = ["return the signed-in h1 heading verbatim", "read heading", "read the heading", "h1"]
+  if (typeof instruction !== "string" || !supported.includes(instruction.trim().toLowerCase()))
+    throw new DeviceReadError("Device Extract supports only the literal h1 heading. Set the instruction to h1.")
+  // Check the document's origin in the same evaluation that reads its text.
+  const heading = await page.evaluate(approved => {
+    if (location.origin !== approved) return null
+    return document.querySelector("h1")?.innerText.trim() ?? ""
+  }, origin)
+  if (heading === null) throw new DeviceReadError("The page left the approved origin.")
+  if (!heading) throw new DeviceReadError("Device Extract found no readable h1 on the approved page.")
+  return heading.slice(0, 4096)
+}
 
 export function approvedOrigin(input) {
   const url = new URL(input)
@@ -60,9 +75,7 @@ export async function openWorkflowTab(origin, address) {
       close,
       async read(instruction) {
         if (!allowed(page.url())) throw new Error("Unexpected navigation.")
-        const { extraction } = await extract({ stagehand, page, instruction })
-        if (!allowed(page.url())) throw new Error("Unexpected navigation.")
-        return extraction
+        return readHeading(page, origin, instruction)
       },
     }
   } catch (error) {
@@ -88,11 +101,12 @@ if (process.send) {
         tab = undefined
       } else throw new Error("Unexpected step.")
       process.send({ text: text.slice(0, 4096) })
-    } catch {
+    } catch (error) {
       try {
         await tab?.close()
       } finally {
-        process.send({ text: null })
+        const explain = error instanceof DeviceReadError
+        process.send({ text: null, notice: explain ? error.message : undefined })
       }
     }
   })

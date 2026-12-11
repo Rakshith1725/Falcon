@@ -1,4 +1,4 @@
-import { Stagehand } from "@browserbasehq/stagehand"
+import { LLMClient, Stagehand } from "@browserbasehq/stagehand"
 
 const model = "google/gemini-3.5-flash-lite"
 
@@ -76,14 +76,22 @@ export async function createWorkflowBrowser(
     throw new Error(
       "This organization is not configured for the local Chrome profile."
     )
-  return attachCompanionBrowser()
-}
-
-// Called on the Chrome machine, either by the guarded development worker or
-// by the locally armed companion. CDP discovery always stays on loopback.
-export async function attachCompanionBrowser() {
   if (!process.env.GOOGLE_API_KEY)
     throw new Error("Set GOOGLE_API_KEY for LOCAL mode.")
+  return attachLocalBrowser(false)
+}
+
+class LiteralOnlyClient extends LLMClient {
+  async createChatCompletion(): Promise<never> {
+    throw new Error("Model calls are disabled for paired device extraction.")
+  }
+}
+
+export function attachCompanionBrowser() {
+  return attachLocalBrowser(true)
+}
+
+async function attachLocalBrowser(companion: boolean) {
   if (
     process.env.BROWSERBASE_CONFIG_DIR ||
     process.env.BROWSERBASE_FLOW_LOGS === "1"
@@ -100,7 +108,8 @@ export async function attachCompanionBrowser() {
     env: "LOCAL",
     localBrowserLaunchOptions: { cdpUrl },
     keepAlive: true,
-    model: { modelName: model, apiKey: process.env.GOOGLE_API_KEY },
+    ...(companion ? { model, llmClient: new LiteralOnlyClient(model) }
+      : { model: { modelName: model, apiKey: process.env.GOOGLE_API_KEY } }),
     disablePino: true,
     disableAPI: true,
     verbose: 0,

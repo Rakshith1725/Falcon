@@ -12,11 +12,10 @@ delete process.env.FALCON_DEVICE_TOKEN
 if (
   !process.stdin.isTTY ||
   new URL(base).protocol !== "https:" ||
-  !credential ||
-  !process.env.GOOGLE_API_KEY
+  !credential
 ) {
   throw new Error(
-    "Execution requires an interactive terminal, paired HTTPS dashboard and local GOOGLE_API_KEY."
+    "Execution requires an interactive terminal and a paired HTTPS dashboard."
   )
 }
 const endpoint = new URL("/api/companion/execution", base)

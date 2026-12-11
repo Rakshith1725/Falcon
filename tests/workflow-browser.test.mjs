@@ -7,16 +7,38 @@ import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
+import { runInNewContext } from "node:vm"
+import html from "next/dist/compiled/node-html-parser/index.js"
 import { setTimeout as delay } from "node:timers/promises"
 import { createWorkflowBrowser } from "../features/workflows/lib/workflow-browser.ts"
 import { openUrl } from "../features/workflows/nodes/open-url.ts"
 import { act } from "../features/workflows/nodes/act.ts"
 import { observe } from "../features/workflows/nodes/observe.ts"
 import { extract } from "../features/workflows/nodes/extract.ts"
-import { openWorkflowTab } from "../companion/browser.mjs"
+import { openWorkflowTab, readHeading } from "../companion/browser.mjs"
 import { serveDevice } from "../companion/session.mjs"
 
 const org = "fixture-org"
+const fixturePage = await readFile(new URL("./fixtures/signed-in.html", import.meta.url), "utf8")
+
+test("device reads only the literal heading and fails closed", async t => {
+  const document = html.parse(fixturePage)
+  const origin = "https://test.invalid"
+  const logs = ["log", "error", "warn", "debug", "info"].map(key => t.mock.method(console, key, () => {}))
+  const model = t.mock.fn(() => { throw new Error("Unexpected inference") })
+  const requests = t.mock.method(globalThis, "fetch", model)
+  const page = { extract: model, evaluate(fn, approved) {
+    return runInNewContext(`(${fn.toString()})(approved)`, { document, location: {origin}, approved, console })
+  } }
+  assert.equal(await readHeading(page, origin, "h1"), "Test account")
+  await assert.rejects(readHeading(page, "https://other.invalid", "h1"), /left the approved origin/)
+  await assert.rejects(readHeading(page, origin, "summarize my account"), /literal h1/)
+  document.querySelector("h1").remove()
+  await assert.rejects(readHeading(page, origin, "h1"), /no readable h1/)
+  assert.equal(model.mock.callCount(), 0)
+  assert.equal(requests.mock.callCount(), 0)
+  assert.ok(logs.every(log => log.mock.callCount() === 0))
+})
 
 test("local Stop disconnects a busy browser before another command can run", async () => {
   const stop = new AbortController()
@@ -167,7 +189,7 @@ test(
       res.writeHead(signedIn ? 200 : 401, { "Content-Type": "text/html" })
       res.end(
         signedIn
-          ? "<title>Test account</title><h1>Test account</h1><button onclick=\"document.title='Confirmed';this.textContent='Confirmed'\">Confirm</button>"
+          ? fixturePage
           : "<title>Sign in required</title>"
       )
     })
@@ -217,8 +239,7 @@ test(
     assert.ok(port, "Chrome did not publish a debugger port")
     const cdp = `http://127.0.0.1:${port}`
     const liveModel = process.env.FALCON_TEST_LIVE_MODEL === "1"
-    const liveDeviceModel = process.env.FALCON_TEST_DEVICE_MODEL === "1"
-    if (liveModel || liveDeviceModel)
+    if (liveModel)
       assert.ok(
         process.env.GOOGLE_API_KEY,
         "Live model test requires GOOGLE_API_KEY"
@@ -228,7 +249,7 @@ test(
       CHROME_CDP_URL: cdp,
       FALCON_LOCAL_ORG_ID: org,
       BROWSERBASE_API_KEY: undefined,
-      GOOGLE_API_KEY: liveModel || liveDeviceModel
+      GOOGLE_API_KEY: liveModel
         ? process.env.GOOGLE_API_KEY
         : "unused-for-navigation",
     })
@@ -306,7 +327,6 @@ test(
       await serveDevice({ origin, signal: stop.signal, post, launch: () =>
         fork(new URL("../companion/browser.mjs", import.meta.url), [], {
           stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
-          execArgv: liveDeviceModel ? [] : ["--import", new URL("./fixtures/heading-model.mjs", import.meta.url).href],
         }) })
       assert.equal(disconnected, true)
       assert.equal(outputs[0], "Test account")
