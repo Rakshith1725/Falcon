@@ -15,8 +15,8 @@ export default async function Page({
   params: Promise<{ id: string }>
 }) {
   const { id } = await params
-  const { orgId } = await auth()
-  if (!orgId) notFound()
+  const { orgId, userId } = await auth()
+  if (!orgId || !userId) notFound()
 
   const workflow = await getWorkflow(orgId, id)
   if (!workflow) notFound()
@@ -39,7 +39,7 @@ export default async function Page({
   const runsToken = await triggerAuth.createPublicToken({
     scopes: {
       read: {
-        tags: [`workflow:${id}`],
+        tags: [`workflow:${id}`, `device:${id}:${userId}`],
       },
     },
     expirationTime: "1hr",
@@ -50,8 +50,8 @@ export default async function Page({
   return (
     <Room roomId={id}>
       <ReactFlowProvider>
-        <WorkflowRunsProvider workflowId={id} accessToken={runsToken}>
-          <WorkflowShell workflowId={id} />
+        <WorkflowRunsProvider workflowId={id} userId={userId} accessToken={runsToken}>
+          <WorkflowShell workflowId={id} defaultTarget={process.env.BROWSER_MODE === "LOCAL" ? "worker" : "cloud"} />
         </WorkflowRunsProvider>
       </ReactFlowProvider>
     </Room>

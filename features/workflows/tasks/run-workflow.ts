@@ -1,5 +1,8 @@
 import toposort from "toposort"
-import { logger, metadata, task } from "@trigger.dev/sdk"
+import { logger, metadata, task, wait } from "@trigger.dev/sdk"
+import type { WorkflowGraph } from "@/lib/db/schema"
+import type { ExecutionTarget } from "@/features/devices/execution"
+import { executions } from "@/features/devices/execution-server"
 import type { DeserializedJson } from "@trigger.dev/core"
 import type { Stagehand } from "@browserbasehq/stagehand"
 import { createWorkflowBrowser } from "@/features/workflows/lib/workflow-browser"
@@ -29,12 +32,15 @@ export type RunStep = {
   error?: string
 }
 
+type RunInput = { workflowId: string; orgId: string; userId?: string; name?: string;
+  graph?: WorkflowGraph; target?: ExecutionTarget; deviceRun?: string }
+
 export const runWorkflowTask = task({
   id: "run-workflow",
   // One local profile has one active browser shared by all local runs.
   queue: process.env.BROWSER_MODE === "LOCAL" ? { concurrencyLimit: 1 } : undefined,
-  run: async ({ workflowId, orgId }: { workflowId: string; orgId: string }, { ctx }) => {
-    const workflow = await getWorkflow(orgId, workflowId)
+  run: async ({ workflowId, orgId, graph, name, target, deviceRun }: RunInput, { ctx }) => {
+    const workflow = graph ? { graph, name } : await getWorkflow(orgId, workflowId)
     if (!workflow?.graph) throw new Error(`Workflow ${workflowId} has no graph`)
 
     const { nodes, edges } = workflow.graph
@@ -77,12 +83,15 @@ export const runWorkflowTask = task({
     let stagehand: Stagehand | undefined
     const getStagehand = async () => {
       if (stagehand) return stagehand
-      stagehand = await createWorkflowBrowser(ctx.environment.type, orgId)
+      if (target === "worker" && process.env.BROWSER_MODE !== "LOCAL") {
+        throw new Error("Select a development worker configured for LOCAL mode.")
+      }
+      stagehand = await createWorkflowBrowser(ctx.environment.type, orgId, target === "cloud")
       try {
         await stagehand.init()
       } catch (error) {
         // Transport errors may include the private debugger WebSocket URL.
-        if (process.env.BROWSER_MODE === "LOCAL") {
+        if (target !== "cloud" && process.env.BROWSER_MODE === "LOCAL") {
           throw new Error("Could not attach to Falcon Chrome. Check the debugging port and leave a tab open.")
         }
         throw error
@@ -131,7 +140,19 @@ export const runWorkflowTask = task({
         // both the success and failure paths.
         const startedAt = Date.now()
         try {
-          const output = await executor({ values, getStagehand })
+          let output: unknown
+          if (typeof target === "object") {
+            const type = node.data.type
+            if (!deviceRun || (type !== "open-url" && type !== "extract")) throw new Error("Unsupported device step")
+            const token = await wait.createToken({ timeout: "90s" })
+            await executions.dispatch(deviceRun, id, { type, value: type === "open-url" ? values.url : values.instruction }, token.id)
+            const resumed = await wait.forToken(token)
+            if (!resumed.ok) throw new Error("Device command expired.")
+            const text = await executions.result(deviceRun, id)
+            output = type === "extract" ? { extraction: text } : { url: values.url, title: text }
+          } else {
+            output = await executor({ values, getStagehand })
+          }
           outputs[id] = output
           step.output = output
         } catch (error) {
@@ -152,6 +173,7 @@ export const runWorkflowTask = task({
       }
       return { steps, browserbaseSessionId: stagehand?.browserbaseSessionID }
     } finally {
+      if (deviceRun) await executions.release(deviceRun)
       // In v3 this disconnects an externally attached CDP context. Cloud
       // sessions retain their original end-of-run cleanup behavior.
       await stagehand?.close()

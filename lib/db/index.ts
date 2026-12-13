@@ -8,7 +8,7 @@ if (!process.env.DATABASE_URL) {
 }
 
 // Pooled HTTP connection — safe for serverless/edge and Next.js Server Components.
-const sql = neon(process.env.DATABASE_URL);
+export const sql = neon(process.env.DATABASE_URL);
 
 export const db = drizzle({ client: sql, schema, casing: "snake_case" });
 

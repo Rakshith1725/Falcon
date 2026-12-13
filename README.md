@@ -88,3 +88,67 @@ For live Gemini Observe, Act and Extract, set `FALCON_TEST_LIVE_MODEL=1` and run
 ```powershell
 node --env-file=.env.local --experimental-strip-types --test tests/workflow-browser.test.mjs
 ```
+
+## Windows companion pairing
+
+In Falcon, select your organization, open **Devices**, name the device, and create a pairing code. Run this from the checkout in Windows PowerShell, supplying the HTTPS origin where you signed in:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\companion\falcon.ps1 -Origin https://YOUR-FALCON-HOST
+```
+
+Enter the code at the hidden prompt and confirm the displayed organization and device. Restart the same command to reconnect using Windows Credential Locker. Each code expires after five minutes or one redemption. Creating a new code replaces your previous code for that organization. Six attempts exhaust a code, including the preview and confirmation.
+
+The companion sends a heartbeat every 15 seconds. After 45 seconds without one, the device appears offline on the next dashboard refresh. **Unpair** revokes access immediately. The companion removes its saved credential when Falcon rejects its next heartbeat. Pairing requires no model key or Chrome process.
+
+### Set up the device tables
+
+For an existing Falcon development database with `workflows` and no device tables, use the standalone migration below. Open `psql` from the repository root, connected to the same dedicated development database and schema the app uses. Check the target and existing tables first:
+
+```sql
+SELECT current_database(), current_schema(), to_regclass('workflows'),
+       to_regclass('devices'), to_regclass('device_pairings'), to_regclass('device_pairing_limits');
+```
+
+If only `workflows` exists, run this in that session and refresh **Devices** after the transaction commits:
+
+```text
+\i lib/db/migrations/0001_device_pairing.sql
+```
+
+A fresh database initialized from a full schema migration may already contain all three device tables. Skip the standalone migration in that case. If only some device tables exist, inspect the schema before applying any migration.
+
+To verify the store locally, use Node 24 with PostgreSQL tools (`initdb`, `pg_ctl`, `psql`) on PATH and run `node --test tests/device-pairing.test.mjs`. The suite creates and removes a disposable loopback cluster.
+
+## Run an editor workflow on a paired device
+
+The dashboard and Trigger worker must run the same revision and use the same Falcon database and Trigger environment. Device selection requires a worker with outbound database access.
+
+Run `npm run db:migrate` for a fresh database or a database with the baseline recorded in `drizzle.__drizzle_migrations`. The CLI uses the recorded migration timestamp. On a development database with the four baseline tables created outside that journal, it attempts to recreate them. For this specific layout, review and run `psql -X -v ON_ERROR_STOP=1 -f lib/db/migrations/standalone/device_execution.sql` against your dedicated database using your usual libpq connection settings. The script applies the journaled execution DDL in a transaction if the table is absent. Rerunning skips an existing table. This path leaves Drizzle's migration history untouched.
+
+1. On the Windows machine, close any existing **FalconChrome** window, then launch the dedicated profile from Git Bash using the following commands. Adjust the executable path for your Chrome installation. Sign in to a harmless test portal with a visible heading. The companion requires Node 24 and reads the first `h1` directly from the approved document. A missing or empty heading fails the step. Model keys are unnecessary.
+
+   ```bash
+   unset CHROME_CDP_URL
+   chrome='/c/Program Files/Google/Chrome/Application/chrome.exe'
+   profile="$(cygpath -aw "$LOCALAPPDATA/FalconChrome")"
+   "$chrome" --enable-automation --remote-debugging-address=127.0.0.1 \
+     --remote-debugging-port=0 "--user-data-dir=$profile" &
+   ```
+
+   Chrome writes its chosen port and browser WebSocket path to the profile's `DevToolsActivePort` file. The companion matches both against loopback discovery, asks that browser for its command line, checks its profile directory and debugging address, and hands the same browser WebSocket URL to Stagehand. A failed check stops the step before a tab opens.
+2. Open an interactive Windows terminal and run the following, substituting the dashboard and the exact test portal origin. Type **ALLOW** locally. The terminal displays **S** and **Ctrl+C** as Stop controls before it starts polling. Run the companion without `-TestOrigin` for presence-only mode.
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\companion\falcon.ps1 -Origin https://YOUR-FALCON-HOST -TestOrigin https://YOUR-TEST-PORTAL
+   ```
+
+3. In the hosted editor, connect **Start → Open URL → Extract**. Set Open URL to the signed-in page on the approved origin and Extract to **Return the signed-in h1 heading verbatim**. Select the named online device and click **Run**. For cloud execution, select **Browserbase cloud**. The **Local development worker** option requires the existing development-only LOCAL configuration.
+4. Watch a separate workflow tab open on the Windows machine. Under the run console select the Extract step. The inspector's `extraction` value should match the visible signed-in heading. The workflow tab closes on normal completion and the Falcon profile stays open.
+5. Start another run and press **S** in the Windows terminal during Open URL. Confirm Extract produces no result, Chrome stays open, and the device becomes unavailable for execution. Restart and approve the companion again. Only a newly submitted run should execute.
+
+The worker sends one step at a time and waits on a Trigger token. An armed companion must poll within ten seconds. Initial reservations expire after 45 seconds and each command has a 90-second deadline. For an ambiguous result POST or a server failure, the companion resends the same result and operation ID up to three attempts total within 6.5 seconds. The browser step executes once. During the same live, authenticated session, an identical result can signal the original wait token again even after the task advances. The backend retains the receipt until the **original claim deadline** for validation. A retry never extends that deadline. Expiry, revocation, or local Stop invalidates the handoff. An interrupted workflow tab can be closed manually.
+
+### Local checks
+
+Run `node --test tests/device-pairing.test.mjs` for the disposable PostgreSQL migration, command, handoff and ownership tests. Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/execution-credential.test.ps1` for the mocked vault and HTTP checks. With `FALCON_TEST_CHROME` set to the Chrome executable, `node --test tests/workflow-browser.test.mjs` also exercises a disposable Chrome profile and signed-in heading using a simulated coordinator. The two-machine acceptance check is steps 1–5 above, with the dashboard and worker hosted and Chrome on a separate Windows machine.

@@ -1,4 +1,5 @@
-import { Stagehand } from "@browserbasehq/stagehand"
+import { LLMClient, Stagehand } from "@browserbasehq/stagehand"
+import { verifiedCompanionDebugger } from "../../../companion/profile.mjs"
 
 const model = "google/gemini-3.5-flash-lite"
 
@@ -51,9 +52,10 @@ async function discoverChrome(origin: string) {
 
 export async function createWorkflowBrowser(
   environmentType: string,
-  orgId: string
+  orgId: string,
+  forceCloud = false
 ) {
-  const mode = process.env.BROWSER_MODE ?? "BROWSERBASE"
+  const mode = forceCloud ? "BROWSERBASE" : process.env.BROWSER_MODE ?? "BROWSERBASE"
   if (mode === "BROWSERBASE") {
     if (!process.env.BROWSERBASE_API_KEY)
       throw new Error("Set BROWSERBASE_API_KEY for BROWSERBASE mode.")
@@ -77,6 +79,20 @@ export async function createWorkflowBrowser(
     )
   if (!process.env.GOOGLE_API_KEY)
     throw new Error("Set GOOGLE_API_KEY for LOCAL mode.")
+  return attachLocalBrowser(false)
+}
+
+class LiteralOnlyClient extends LLMClient {
+  async createChatCompletion(): Promise<never> {
+    throw new Error("Model calls are disabled for paired device extraction.")
+  }
+}
+
+export function attachCompanionBrowser() {
+  return attachLocalBrowser(true)
+}
+
+async function attachLocalBrowser(companion: boolean) {
   if (
     process.env.BROWSERBASE_CONFIG_DIR ||
     process.env.BROWSERBASE_FLOW_LOGS === "1"
@@ -86,14 +102,15 @@ export async function createWorkflowBrowser(
     )
   }
 
-  const cdpUrl = await discoverChrome(
-    process.env.CHROME_CDP_URL ?? "http://127.0.0.1:9222"
-  )
+  const cdpUrl = companion
+    ? await verifiedCompanionDebugger(discoverChrome)
+    : await discoverChrome(process.env.CHROME_CDP_URL ?? "http://127.0.0.1:9222")
   return new Stagehand({
     env: "LOCAL",
     localBrowserLaunchOptions: { cdpUrl },
     keepAlive: true,
-    model: { modelName: model, apiKey: process.env.GOOGLE_API_KEY },
+    ...(companion ? { model, llmClient: new LiteralOnlyClient(model) }
+      : { model: { modelName: model, apiKey: process.env.GOOGLE_API_KEY } }),
     disablePino: true,
     disableAPI: true,
     verbose: 0,

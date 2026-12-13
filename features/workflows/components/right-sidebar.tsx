@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useTransition } from "react"
+import { useEffect, useState, useTransition } from "react"
 import { useReactFlow, useStore } from "@xyflow/react"
 import {  MoreHorizontal, Play, Square, Trash2 } from "lucide-react"
 import { toast } from "sonner"
@@ -27,6 +27,7 @@ import { Textarea } from "@/components/ui/textarea"
 import {
   cancelWorkflowRunAction,
   deleteWorkflowAction,
+  listExecutionTargets,
   runWorkflowAction,
 } from "@/features/workflows/actions"
 import { NodeIcon } from "@/features/workflows/components/node-icon"
@@ -332,9 +333,31 @@ function ActionsMenu({ workflowId }: { workflowId: string }) {
 // Toggles between running the current workflow and stopping the run in flight.
 // While a run is live it becomes a Stop button that cancels that run; otherwise
 // it validates the graph and kicks off a new run.
-function RunButton({ workflowId }: { workflowId: string }) {
+type RunControlsProps = {
+  workflowId: string
+  defaultTarget: "worker" | "cloud"
+}
+
+function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
   const { getNodes, getEdges } = useReactFlow<StepNodeType>()
   const [isPending, startTransition] = useTransition()
+  const [target, setTarget] = useState<string>(defaultTarget)
+  const [devices, setDevices] = useState<Awaited<
+    ReturnType<typeof listExecutionTargets>
+  > | null>([])
+  useEffect(() => {
+    let mounted = true
+    async function refresh() {
+      const rows = await listExecutionTargets().catch(() => null)
+      if (mounted) setDevices(rows)
+    }
+    void refresh()
+    const timer = setInterval(refresh, 5000)
+    return () => {
+      mounted = false
+      clearInterval(timer)
+    }
+  }, [])
   // The run in flight, if any. At most one is live at a time, so its presence
   // decides which mode the button is in.
   const liveRun = useLiveRun()
@@ -362,26 +385,63 @@ function RunButton({ workflowId }: { workflowId: string }) {
   }
 
   return (
-    <Button
-      size="sm"
-      variant="secondary"
-      disabled={isPending}
-      onClick={() => {
-        const graph = { nodes: getNodes(), edges: getEdges() }
-        const problems = validateGraph(graph)
-        if (problems.length > 0) {
-          toast.error(problems[0])
-          return
+    <div className="flex min-w-0 flex-col items-end gap-1">
+      <select
+        aria-label="Execution target"
+        className="max-w-full rounded border bg-background p-1 text-xs"
+        value={target}
+        onChange={(event) => setTarget(event.target.value)}
+      >
+        <option value="worker">Local development worker</option>
+        <option value="cloud">Browserbase cloud</option>
+        {devices === null && <option disabled>Device list unavailable</option>}
+        {devices?.map((d) => (
+          <option key={d.id} value={d.id} disabled={d.status === "offline"}>
+            {d.name} ({d.status})
+          </option>
+        ))}
+      </select>
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={
+          isPending ||
+          (target !== "worker" &&
+            target !== "cloud" &&
+            !devices?.some((d) => d.id === target && d.status === "online"))
         }
+        onClick={() => {
+          const graph = { nodes: getNodes(), edges: getEdges() }
+          const problems = validateGraph(graph)
+          if (problems.length > 0) {
+            toast.error(problems[0])
+            return
+          }
 
-        startTransition(async () => {
-          await runWorkflowAction({ id: workflowId, graph })
-        })
-      }}
-    >
-      <Play fill="primary" />
-      Run
-    </Button>
+          startTransition(async () => {
+            try {
+              await runWorkflowAction({
+                id: workflowId,
+                graph,
+                target:
+                  target === "worker" || target === "cloud"
+                    ? target
+                    : { deviceId: target },
+              })
+            } catch (error) {
+              toast.error(
+                error instanceof Error
+                  ? error.message
+                  : "Could not start the run."
+              )
+            }
+          })
+        }}
+      >
+        <Play fill="primary" />
+        Run
+      </Button>
+    </div>
   )
 }
 
@@ -389,7 +449,7 @@ function RunButton({ workflowId }: { workflowId: string }) {
 // The sidebar itself — header on top, then the Toolbar / Editor tabs.
 // ---------------------------------------------------------------------------
 
-export function RightSidebar({ workflowId }: { workflowId: string }) {
+export function RightSidebar({ workflowId, defaultTarget }: RunControlsProps) {
   const [tab, setTab] = useState("toolbar")
 
   // TODO: read the currently selected node from React Flow.
@@ -413,7 +473,7 @@ export function RightSidebar({ workflowId }: { workflowId: string }) {
       <Tabs value={tab} onValueChange={setTab} className="size-full gap-0">
         <div className="flex items-center justify-between border-b border-border p-2">
           <ActionsMenu workflowId={workflowId} />
-          <RunButton workflowId={workflowId} />
+          <RunButton workflowId={workflowId} defaultTarget={defaultTarget} />
         </div>
         <TabsList className="m-2 w-fit bg-background">
           <TabsTrigger

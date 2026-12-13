@@ -1,4 +1,6 @@
 import * as React from "react"
+import Link from "next/link"
+import { Monitor } from "lucide-react"
 import { OrganizationSwitcher, UserButton } from "@clerk/nextjs"
 import { auth } from "@clerk/nextjs/server"
 
@@ -54,6 +56,10 @@ export async function AppSidebar({
         />
       </SidebarContent>
       <SidebarFooter className="group-data-[collapsible=icon]:items-center">
+        <Link href="/devices" aria-label="Devices" title="Devices" className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-sidebar-accent">
+          <Monitor size={16} />
+          <span className="group-data-[collapsible=icon]:hidden">Devices</span>
+        </Link>
         <UserButton
           appearance={{
             elements: {
