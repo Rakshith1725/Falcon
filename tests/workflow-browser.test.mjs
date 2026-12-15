@@ -22,6 +22,31 @@ import { WebSocketServer } from "ws"
 const org = "fixture-org"
 const fixturePage = await readFile(new URL("./fixtures/signed-in.html", import.meta.url), "utf8")
 
+test("remote cancellation acknowledges only after disconnecting automation", async () => {
+  const events = []
+  const worker = new EventEmitter()
+  worker.send = () => events.push("open")
+  worker.kill = () => { events.push("detach"); worker.emit("exit") }
+  const signal = new AbortController().signal
+  await serveDevice({
+    signal, origin: "https://test.invalid", launch: () => worker,
+    notify: message => events.push(message),
+    post: async (action, body, request) => {
+      if (action === "poll") {
+        if (events.length) return { run: "demo", cancel: true }
+        return { run: "demo", command: { run: "demo", command: { type: "open-url" },
+          operation: randomUUID(), claim: randomUUID(), deadline: new Date(Date.now() + 15000).toISOString() } }
+      }
+      if (action === "stop") {
+        assert.ok(request instanceof AbortSignal)
+        assert.equal(body.stopped, true)
+        events.push("ack")
+      }
+    },
+  })
+  assert.deepEqual(events, ["open", "Cancellation requested.", "detach", "ack", "Cancellation confirmed."])
+})
+
 test("device reads only the literal heading and fails closed", async t => {
   const document = html.parse(fixturePage)
   const origin = "https://test.invalid"
@@ -45,18 +70,35 @@ test("local Stop disconnects a busy browser before another command can run", asy
   const stop = new AbortController()
   const calls = []
   const worker = new EventEmitter()
-  worker.kill = () => { calls.push("disconnect") }
+  worker.kill = () => { calls.push("disconnect"); worker.emit("exit") }
   worker.send = () => { calls.push("execute"); stop.abort() }
   await serveDevice({
     signal: stop.signal, origin: "https://test.invalid", launch: () => worker,
     post: async action => {
       calls.push(action)
       if (action === "poll") return { run: "demo", command: {
-        run: "demo", command: { type: "open-url" }, deadline: new Date(Date.now() + 10000).toISOString(),
+        run: "demo", claim: randomUUID(), operation: randomUUID(), command: { type: "open-url" }, deadline: new Date(Date.now() + 10000).toISOString(),
       } }
     },
   })
   assert.deepEqual(calls, ["connect", "poll", "execute", "disconnect", "stop"])
+})
+
+test("local Stop reports connection loss if the acknowledgement times out", async () => {
+  const stop = new AbortController()
+  const messages = []
+  await serveDevice({
+    signal: stop.signal, origin: "https://test.invalid", notify: message => messages.push(message),
+    post: async (action, body, signal) => {
+      if (action === "connect") stop.abort()
+      if (action === "stop") {
+        assert.equal(body.stopped, true)
+        assert.ok(signal instanceof AbortSignal)
+        throw new DOMException("private details", "TimeoutError")
+      }
+    },
+  })
+  assert.deepEqual(messages, ["Cancellation requested.", "Connection lost. Check the run before retrying."])
 })
 
 function setEnv(t, values) {
@@ -81,7 +123,7 @@ test("a persistently unavailable result endpoint exhausts three attempts and det
   await assert.rejects(serveDevice({
     origin: "https://test.invalid", signal: stop.signal, launch: () => worker,
     post: async (action, body, signal) => {
-      if (action === "poll") return { run: "run", command: { run: "run", step: "open", claim: "claim",
+      if (action === "poll") return { run: "run", command: { run: "run", step: "open", claim: "claim", operation: randomUUID(),
         command: { type: "open-url" }, deadline: new Date(Date.now() + 90000).toISOString() } }
       if (action === "result") {
         assert.ok(signal instanceof AbortSignal)
@@ -351,7 +393,7 @@ test(
       const commands = [
         { type: "open-url", value: origin + "/account" },
         { type: "extract", value: "Return the signed-in h1 heading verbatim" },
-      ].map(command => ({ run, step: command.type, command, claim: randomUUID(), deadline }))
+      ].map(command => ({ run, step: command.type, command, operation: randomUUID(), claim: randomUUID(), deadline }))
       const outputs = []
       let sent = 0
       let disconnected = false

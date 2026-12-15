@@ -1,8 +1,17 @@
 import { wait } from "@trigger.dev/sdk"
+import { after } from "next/server"
 import { executions } from "@/features/devices/execution-server"
 import { acceptResult, isId } from "@/features/devices/execution"
 
 export async function POST(request: Request) {
+  try {
+    return await handle(request)
+  } catch {
+    return new Response(null, { status: 503 })
+  }
+}
+
+async function handle(request: Request) {
   const token = request.headers
     .get("authorization")
     ?.match(/^Bearer ([a-f0-9]{64})$/)?.[1]
@@ -29,9 +38,16 @@ export async function POST(request: Request) {
       return response.status === 409 ? unavailable() : response
     }
     case "stop": {
-      const id = await executions.disconnect(token, data.session)
-      if (id) await wait.completeToken(id, { stopped: true })
-      else if (!await executions.authenticated(token)) return new Response(null, { status: 401 })
+      const ended = await executions.disconnect(token, data.session, data.stopped === true)
+      if (!ended) return unavailable()
+      const waitId = ended.wait_id
+      if (typeof waitId === "string") {
+        after(async () => {
+          await wait.completeToken(waitId, { stopped: true },
+            { retry: { maxAttempts: 1 } }).catch(() => {})
+        })
+      }
+      if (data.stopped === true && ended.state === "lost") return new Response(null, { status: 409 })
       return new Response(null, { status: 204 })
     }
     default:

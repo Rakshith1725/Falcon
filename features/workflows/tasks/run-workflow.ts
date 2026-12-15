@@ -1,5 +1,6 @@
 import toposort from "toposort"
-import { logger, metadata, task, wait } from "@trigger.dev/sdk"
+import { AbortTaskRunError, logger, metadata, task, wait } from "@trigger.dev/sdk"
+import { checkedOutput } from "@/features/workflows/lib/step-result"
 import type { WorkflowGraph } from "@/lib/db/schema"
 import type { ExecutionTarget } from "@/features/devices/execution"
 import { executions } from "@/features/devices/execution-server"
@@ -28,7 +29,7 @@ export type RunStep = {
   durationMs?: number
   // Whatever the executor returned, kept for the console's per-step detail view.
   output?: unknown
-  // The thrown error's message, set only when status is "failed".
+  // Only a fixed diagnostic is safe to publish here.
   error?: string
 }
 
@@ -39,7 +40,7 @@ export const runWorkflowTask = task({
   id: "run-workflow",
   // One local profile has one active browser shared by all local runs.
   queue: process.env.BROWSER_MODE === "LOCAL" ? { concurrencyLimit: 1 } : undefined,
-  run: async ({ workflowId, orgId, graph, name, target, deviceRun }: RunInput, { ctx }) => {
+  run: async ({ workflowId, orgId, graph, name, target, deviceRun }: RunInput, { ctx, signal }) => {
     const workflow = graph ? { graph, name } : await getWorkflow(orgId, workflowId)
     if (!workflow?.graph) throw new Error(`Workflow ${workflowId} has no graph`)
 
@@ -56,7 +57,8 @@ export const runWorkflowTask = task({
       )
       .filter((id) => connected.has(id))
 
-    logger.log(`Running workflow ${workflow.name}`, { steps: order.length })
+    logger.log("Running workflow", { steps: order.length })
+    if (deviceRun) metadata.set("deviceRun", deviceRun)
 
     // Seed every step as "pending" up front and publish, so the canvas can render
     // the full run as a list of spinners before any node starts. type and title
@@ -109,7 +111,8 @@ export const runWorkflowTask = task({
         const id = order[i]
         const step = steps[i]
         const node = byId.get(id)!
-        logger.log(`Running step: ${node.data.title}`)
+        signal.throwIfAborted()
+        logger.log("Running step", { index: i })
 
         // A node with no executor (the start trigger) does no work and produces no
         // output — mark it done rather than leaving it "pending", which reads as
@@ -144,27 +147,39 @@ export const runWorkflowTask = task({
           if (typeof target === "object") {
             const type = node.data.type
             if (!deviceRun || (type !== "open-url" && type !== "extract")) throw new Error("Unsupported device step")
-            const token = await wait.createToken({ timeout: "90s" })
-            await executions.dispatch(deviceRun, id, { type, value: type === "open-url" ? values.url : values.instruction }, token.id)
-            const resumed = await wait.forToken(token)
-            if (!resumed.ok) throw new Error("Device command expired.")
-            const text = await executions.result(deviceRun, id)
+            const token = await wait.createToken({ timeout: "90s", idempotencyKey: `${deviceRun}:${id}` })
+            signal.throwIfAborted()
+            const operation = await executions.dispatch(deviceRun, id, {
+              type, value: type === "open-url" ? values.url : values.instruction,
+            }, token.id)
+            let text = operation.text
+            if (text === undefined && operation.wait) {
+              // A lost wakeup can time out even when Postgres accepted the
+              // result on time. Only a matching persisted receipt can advance.
+              await wait.forToken(operation.wait)
+              text = await executions.result(deviceRun, id)
+            }
+            if (text === undefined) throw new Error("Missing device result.")
             output = type === "extract" ? { extraction: text } : { url: values.url, title: text }
           } else {
-            output = await executor({ values, getStagehand })
+            output = checkedOutput(await executor({ values, getStagehand }))
           }
           outputs[id] = output
           step.output = output
-        } catch (error) {
+        } catch {
           // Flush the "failed" state before the throw unwinds the run: a thrown run
           // returns no output, so this flushed metadata is the only way the canvas
           // ever learns which node failed — and the only place its error survives.
           step.status = "failed"
           step.durationMs = Date.now() - startedAt
-          step.error = error instanceof Error ? error.message : String(error)
+          step.error = deviceRun ? "Device step stopped. Check the run status." : "Step execution failed."
           publishSteps()
           await metadata.flush()
-          throw error
+          if (deviceRun && ctx.attempt.number < 2 && !signal.aborted &&
+              await executions.canRetry(deviceRun).catch(() => true))
+            throw new Error(step.error)
+          if (deviceRun) await executions.release(deviceRun).catch(() => {})
+          throw new AbortTaskRunError(step.error)
         }
 
         step.status = "done"
@@ -173,10 +188,11 @@ export const runWorkflowTask = task({
       }
       return { steps, browserbaseSessionId: stagehand?.browserbaseSessionID }
     } finally {
-      if (deviceRun) await executions.release(deviceRun)
       // In v3 this disconnects an externally attached CDP context. Cloud
       // sessions retain their original end-of-run cleanup behavior.
-      await stagehand?.close()
+      await stagehand?.close().catch(() => {
+        throw new AbortTaskRunError("Browser cleanup failed.")
+      })
     }
   },
 })

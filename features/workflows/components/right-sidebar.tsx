@@ -25,13 +25,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 
 import {
+  acknowledgeDeviceReview,
   cancelWorkflowRunAction,
   deleteWorkflowAction,
   listExecutionTargets,
   runWorkflowAction,
 } from "@/features/workflows/actions"
 import { NodeIcon } from "@/features/workflows/components/node-icon"
-import { useLiveRun } from "@/features/workflows/components/workflow-runs-provider"
+import { useLiveRun, useWorkflowRuns } from "@/features/workflows/components/workflow-runs-provider"
+import { outcomeLabel } from "@/features/devices/outcome"
 import { useUpstreamConnections } from "@/features/workflows/hooks/use-upstream-connections"
 import { validateGraph } from "@/features/workflows/lib/validate-graph"
 import {
@@ -361,26 +363,53 @@ function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
   // The run in flight, if any. At most one is live at a time, so its presence
   // decides which mode the button is in.
   const liveRun = useLiveRun()
+  const { outcomes } = useWorkflowRuns()
+  const issue = outcomes.find(row =>
+    (row.workflow === workflowId || row.device === target) &&
+    (row.state === "cancelling" || row.review === "required"))
+  const [requested, setRequested] = useState("")
 
   if (liveRun) {
     return (
       <Button
         size="sm"
         variant="destructive"
-        disabled={isPending}
+        disabled={isPending || requested === liveRun.id}
         onClick={() => {
           startTransition(async () => {
             try {
-              await cancelWorkflowRunAction(liveRun.id)
+              setRequested(liveRun.id)
+              const run = liveRun.metadata?.deviceRun
+              await cancelWorkflowRunAction(liveRun.id, typeof run === "string" ? run : undefined)
             } catch {
+              setRequested("")
               toast.error("Couldn't stop the run.")
             }
           })
         }}
       >
         <Square fill="currentColor" />
-        Stop
+        {requested === liveRun.id ? "Cancellation requested" : "Stop"}
       </Button>
+    )
+  }
+
+  if (issue) {
+    return (
+      <div className="min-w-0 text-right text-xs">
+        <p role="status">{issue.name} · {outcomeLabel(issue)}</p>
+        {issue.state !== "cancelling" && (
+          <Button size="sm" variant="outline" disabled={isPending}
+            onClick={() => {
+              if (!window.confirm("Check the last action in Falcon Chrome. It may have taken effect. Have you reviewed it and decided it is safe to allow another run?")) return
+              startTransition(async () => {
+                await acknowledgeDeviceReview(issue.id).catch(() => toast.error("Could not save the review."))
+              })
+            }}>
+            Review outcome
+          </Button>
+        )}
+      </div>
     )
   }
 
@@ -428,12 +457,8 @@ function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
                     ? target
                     : { deviceId: target },
               })
-            } catch (error) {
-              toast.error(
-                error instanceof Error
-                  ? error.message
-                  : "Could not start the run."
-              )
+            } catch {
+              toast.error("Could not start the run. Check the target and run status.")
             }
           })
         }}

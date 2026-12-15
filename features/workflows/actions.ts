@@ -5,6 +5,7 @@ import { auth } from "@clerk/nextjs/server"
 import { runs, tasks } from "@trigger.dev/sdk"
 import { revalidatePath } from "next/cache"
 import { redirect } from "next/navigation"
+import { after } from "next/server"
 
 import type { runWorkflowTask } from "@/features/workflows/tasks/run-workflow";
 
@@ -12,12 +13,20 @@ import { liveblocks } from "@/lib/liveblocks"
 import { createWorkflow, deleteWorkflow, saveWorkflowGraph } from "@/features/workflows/data"
 import { WorkflowGraph } from "@/lib/db/schema"
 import { randomUUID } from "node:crypto"
-import { freezeRun, type ExecutionTarget } from "@/features/devices/execution"
+import { freezeRun, isId, type ExecutionTarget } from "@/features/devices/execution"
 import { executions } from "@/features/devices/execution-server"
 import { currentOwner } from "@/features/devices/server"
 
 export async function listExecutionTargets() {
   return executions.targets(await currentOwner())
+}
+
+export async function deviceRunOutcomes(workflow: string) {
+  return executions.outcomes(await currentOwner(), workflow)
+}
+
+export async function acknowledgeDeviceReview(run: string) {
+  await executions.review(await currentOwner(), run)
 }
 
 export async function createWorkflowAction(name: string) {
@@ -96,19 +105,19 @@ export async function runWorkflowAction({
   })
   const deviceRun = typeof target === "object" ? randomUUID() : undefined
   if (deviceRun && typeof target === "object")
-    await executions.reserve({ orgId, userId }, target.deviceId, deviceRun)
+    await executions.reserve({ orgId, userId }, target.deviceId, deviceRun, id)
   const handle = await tasks
     .trigger<typeof runWorkflowTask>(
       "run-workflow",
       { workflowId: id, orgId, userId, name, ...snapshot, deviceRun },
       {
         tags: [deviceRun ? `device:${id}:${userId}` : `workflow:${id}`],
-        ...(deviceRun ? { maxAttempts: 1, ttl: "45s" } : {}),
+        ...(deviceRun ? { maxAttempts: 2, ttl: "45s", metadata: { deviceRun }, idempotencyKey: deviceRun } : {}),
       }
     )
-    .catch(async (error) => {
+    .catch(async () => {
       if (deviceRun) await executions.release(deviceRun)
-      throw error
+      throw new Error("Could not queue the workflow.")
     })
 
   Sentry.logger.info("Workflow run triggered", {
@@ -121,8 +130,22 @@ export async function runWorkflowAction({
   return handle
 }
 
-export async function cancelWorkflowRunAction(runId: string) {
+export async function cancelWorkflowRunAction(runId: string, deviceRun?: string) {
   const { userId, orgId } = await currentOwner()
+  if (isId(deviceRun)) {
+    // Persist the fence first, even if the orchestration service is unreachable.
+    if (!await executions.cancel({ userId, orgId }, deviceRun)) return
+    after(async () => {
+      try {
+        const run = await runs.retrieve<typeof runWorkflowTask>(runId)
+        if (run.taskIdentifier === "run-workflow" && run.payload?.deviceRun === deviceRun &&
+            run.payload.orgId === orgId && run.payload.userId === userId) await runs.cancel(runId)
+      } catch {
+        // The durable fence also applies when the worker's bounded wait ends.
+      }
+    })
+    return
+  }
   const run = await runs.retrieve<typeof runWorkflowTask>(runId)
   if (
     run.taskIdentifier !== "run-workflow" ||
@@ -130,7 +153,10 @@ export async function cancelWorkflowRunAction(runId: string) {
     (run.payload.deviceRun && run.payload.userId !== userId)
   )
     throw new Error("Run unavailable")
-  if (run.payload.deviceRun) await executions.release(run.payload.deviceRun)
+  if (run.payload.deviceRun) {
+    const requested = await executions.cancel({ userId, orgId }, run.payload.deviceRun)
+    if (!requested) return
+  }
 
   Sentry.getIsolationScope().setAttributes({
     action: "cancelWorkflowRunAction",
@@ -140,5 +166,5 @@ export async function cancelWorkflowRunAction(runId: string) {
 
   await runs.cancel(runId)
 
-  Sentry.logger.info("Workflow run cancelled", { runId, orgId })
+  Sentry.logger.info("Workflow cancellation requested", { runId, orgId })
 }

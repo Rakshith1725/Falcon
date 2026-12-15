@@ -3,6 +3,7 @@ import { openUrl } from "../features/workflows/nodes/open-url.ts"
 import { ProfileVerificationError } from "./profile.mjs"
 
 class DeviceReadError extends Error {}
+class NavigationUncertain extends Error {}
 
 export async function readHeading(page, origin, instruction) {
   const supported = ["return the signed-in h1 heading verbatim", "read heading", "read the heading", "h1"]
@@ -69,7 +70,10 @@ export async function openWorkflowTab(origin, address) {
         .catch(() => {})
     })
     await session.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] })
-    const { title } = await openUrl({ stagehand, page, url: address })
+    const { title } = await openUrl({ stagehand, page, url: address }).catch(() => {
+      // A timeout does not establish whether the server processed the request.
+      throw new NavigationUncertain()
+    })
     if (!allowed(page.url())) throw new Error("Unexpected navigation.")
     return {
       title,
@@ -80,7 +84,7 @@ export async function openWorkflowTab(origin, address) {
       },
     }
   } catch (error) {
-    await close()
+    await close().catch(() => {})
     throw error
   }
 }
@@ -106,8 +110,9 @@ if (process.send) {
       try {
         await tab?.close()
       } finally {
-        const explain = error instanceof DeviceReadError || error instanceof ProfileVerificationError
-        process.send({ text: null, notice: explain ? error.message : undefined })
+        const notice = error instanceof ProfileVerificationError ? "profile"
+          : error instanceof DeviceReadError ? "heading" : undefined
+        process.send({ text: null, notice, uncertain: error instanceof NavigationUncertain })
       }
     }
   })

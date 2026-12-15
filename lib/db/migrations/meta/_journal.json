@@ -15,6 +15,13 @@
       "when": 1796919039274,
       "tag": "0001_device_execution",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797254989070,
+      "tag": "0002_device_runs",
+      "breakpoints": true
     }
   ]
 }

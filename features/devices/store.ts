@@ -54,7 +54,8 @@ export function deviceStore(query: Query) {
   async function heartbeat(token: string) {
     if (!/^[0-9a-f]{64}$/.test(token)) return false
     const rows = await query(`UPDATE devices SET last_seen_at = now()
-      WHERE token_hash = $1 RETURNING id`, [hash(token)])
+      WHERE token_hash = $1 AND (credential_expires_at IS NULL OR credential_expires_at > now())
+      RETURNING id`, [hash(token)])
     return rows.length === 1
   }
 
@@ -64,7 +65,7 @@ export function deviceStore(query: Query) {
         AND to_regclass('device_pairings') IS NOT NULL
         AND to_regclass('device_pairing_limits') IS NOT NULL`, [])
     if (!ready.length) return null
-    const rows = await query(`SELECT id, name, CASE WHEN token_hash IS NULL THEN 'revoked'
+    const rows = await query(`SELECT id, name, CASE WHEN token_hash IS NULL OR credential_expires_at <= now() THEN 'revoked'
       WHEN last_seen_at > now() - interval '45 seconds' THEN 'online' ELSE 'offline' END AS status
       FROM devices WHERE user_id = $1 AND org_id = $2 ORDER BY name, id`, [owner.userId, owner.orgId])
     return rows as Device[]
