@@ -64,6 +64,7 @@ function StepRow({
       <span className={cn("truncate font-medium", isFailed && "text-destructive")}>
         {step.title}
       </span>
+      {step.status !== "done" && !isInactive && <span className="text-xs">{step.status}</span>}
       {step.durationMs != null && (
         <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
           {prettyMilliseconds(step.durationMs)}
@@ -130,7 +131,7 @@ export function LogsPanel({
         <div key={run.id} className="flex flex-col gap-0.5">
           <div className="flex items-center gap-2 px-2 py-1 text-xs font-medium text-muted-foreground">
             <span>{run.createdAt.toLocaleTimeString()}</span>
-            <span className="lowercase">{run.status}</span>
+            <span>{run.target} · {run.status}</span>
           </div>
           {run.steps.map((step) => (
             <StepRow

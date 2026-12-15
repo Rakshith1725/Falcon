@@ -50,7 +50,7 @@ export default async function Page({
   return (
     <Room roomId={id}>
       <ReactFlowProvider>
-        <WorkflowRunsProvider workflowId={id} userId={userId} accessToken={runsToken}>
+        <WorkflowRunsProvider key={`${orgId}:${userId}:${id}`} workflowId={id} userId={userId} accessToken={runsToken}>
           <WorkflowShell workflowId={id} defaultTarget={process.env.BROWSER_MODE === "LOCAL" ? "worker" : "cloud"} />
         </WorkflowRunsProvider>
       </ReactFlowProvider>

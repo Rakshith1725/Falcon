@@ -2,7 +2,7 @@ import { serveDevice } from "./session.mjs"
 import { randomUUID } from "node:crypto"
 import { executionExitCode, executionPost } from "./transport.mjs"
 
-import { approvedOrigin } from "./browser.mjs"
+import { approvedOrigin } from "./origin.mjs"
 
 const [base, input] = process.argv.slice(2)
 const origin = (() => {

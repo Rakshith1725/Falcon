@@ -1,9 +1,8 @@
 "use client"
 
 import { createContext, useContext, useEffect, useMemo, useState } from "react"
-import { deviceRunOutcomes } from "@/features/workflows/actions"
 import type { DeviceOutcome } from "@/features/devices/execution"
-import { outcomeLabel } from "@/features/devices/outcome"
+import { activeTask, displaySteps, executionLabel, outcomeLabel, reconcileRuns, watchExecution, type DashboardSnapshot } from "@/features/devices/outcome"
 import { useRealtimeRunsWithTag } from "@trigger.dev/react-hooks"
 
 import type { RunStep, runWorkflowTask } from "@/features/workflows/tasks/run-workflow"
@@ -15,6 +14,8 @@ type WorkflowRun = ReturnType<
 interface WorkflowRunsContextValue {
   runs: WorkflowRun[]
   outcomes: DeviceOutcome[]
+  devices: DashboardSnapshot["devices"]
+  unavailable: boolean
   error?: Error
 }
 
@@ -42,24 +43,22 @@ export function WorkflowRunsProvider({
   )
 
   const deviceRuns = useRealtimeRunsWithTag<typeof runWorkflowTask>(`device:${workflowId}:${userId}`, { accessToken })
-  const [outcomes, setOutcomes] = useState<DeviceOutcome[]>([])
-  useEffect(() => {
-    let closed = false
-    let timer: ReturnType<typeof setTimeout>
-    async function refresh() {
-      const updates = await deviceRunOutcomes(workflowId).catch(() => null)
-      if (closed) return
-      if (updates) setOutcomes(updates)
-      const cancelling = updates?.some(row => row.state === "cancelling")
-      timer = setTimeout(refresh, cancelling ? 1000 : 4000)
-    }
-    void refresh()
-    return () => { closed = true; clearTimeout(timer) }
-  }, [workflowId, userId])
-  const value = useMemo<WorkflowRunsContextValue>(
-    () => ({ runs: [...runs, ...deviceRuns.runs], outcomes, error: error ?? deviceRuns.error }),
-    [runs, error, deviceRuns.runs, deviceRuns.error, outcomes]
-  )
+  const [snapshot, setSnapshot] = useState<DashboardSnapshot>({ outcomes: [], devices: [] })
+  const [unavailable, setUnavailable] = useState(false)
+  useEffect(() => watchExecution(workflowId, next => {
+    setSnapshot(next)
+    setUnavailable(false)
+  }, () => setUnavailable(true)), [workflowId, userId])
+  const [previous, setPrevious] = useState<WorkflowRun[]>([])
+  const current = reconcileRuns(previous, [...runs, ...deviceRuns.runs])
+  if (current.length !== previous.length || current.some((run, i) =>
+      run.id !== previous[i].id || run.status !== previous[i].status ||
+      run.updatedAt.getTime() !== previous[i].updatedAt.getTime())) {
+    setPrevious(current)
+  }
+  const value: WorkflowRunsContextValue = {
+    runs: current, ...snapshot, unavailable, error: error ?? deviceRuns.error,
+  }
 
   return (
     <WorkflowRunsContext.Provider value={value}>
@@ -80,8 +79,8 @@ export function useWorkflowRuns() {
 
 // A run is still producing steps while it's queued or executing.
 function isRunLive(run: WorkflowRun, outcomes: DeviceOutcome[]): boolean {
-  return ["QUEUED", "EXECUTING", "WAITING", "REATTEMPTING", "PENDING_VERSION", "DELAYED"].includes(run.status)
-    && !outcomeLabel(outcomes.find(row => row.id === run.metadata?.deviceRun))
+  const outcome = outcomes.find(row => row.id === run.metadata?.deviceRun)
+  return activeTask(run.status) && outcome?.state !== "completed" && !outcomeLabel(outcome)
 }
 
 // The steps of a run, wherever they live. Prefer the run's final output steps
@@ -89,12 +88,8 @@ function isRunLive(run: WorkflowRun, outcomes: DeviceOutcome[]): boolean {
 // task publishes while it runs — a failed or in-flight run only has the latter.
 function stepsForRun(run: WorkflowRun, outcomes: DeviceOutcome[]): RunStep[] {
   const metadataSteps = run.metadata?.steps as RunStep[] | undefined
-  const steps = run.output?.steps ?? metadataSteps ?? []
   const outcome = outcomes.find(row => row.id === run.metadata?.deviceRun)
-  const label = outcomeLabel(outcome)
-  if (!label) return steps
-  return steps.map(step => step.nodeId === outcome?.step && step.status !== "done"
-    ? { ...step, status: "failed", error: label } : step)
+  return displaySteps(run.output?.steps ?? metadataSteps ?? [], run.status, outcome)
 }
 
 interface LatestRunSteps {
@@ -119,11 +114,11 @@ export function useLatestRunSteps(): LatestRunSteps {
   }, [runs, outcomes])
 }
 
-// The run currently in flight, if any — at most one is live at a time. A Stop
-// button reads this to know whether there's a run to cancel and, if so, its id.
-export function useLiveRun(): WorkflowRun | undefined {
-  const { runs, outcomes } = useWorkflowRuns()
-  return runs.find(run => isRunLive(run, outcomes))
+function targetLabel(run: WorkflowRun, outcomes: DeviceOutcome[]) {
+  if (run.metadata?.deviceRun)
+    return outcomes.find(row => row.id === run.metadata?.deviceRun)?.name ?? "Paired device"
+  const target = run.metadata?.executionTarget ?? run.payload?.target
+  return target === "cloud" ? "Browserbase" : target === "worker" ? "Development worker" : "Workflow"
 }
 
 // The Browserbase session id a finished run drove, read from its final output so
@@ -139,6 +134,8 @@ function sessionIdForRun(run: WorkflowRun): string | undefined {
 export interface ConsoleRun {
   id: string
   status: string
+  target: string
+  deviceRun?: string
   createdAt: Date
   isLive: boolean
   steps: RunStep[]
@@ -157,7 +154,9 @@ export function useConsoleRuns(): ConsoleRun[] {
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .map((run) => ({
           id: run.id,
-          status: outcomeLabel(outcomes.find(row => row.id === run.metadata?.deviceRun)) ?? run.status,
+          status: executionLabel(run.status, outcomes.find(row => row.id === run.metadata?.deviceRun)),
+          deviceRun: typeof run.metadata?.deviceRun === "string" ? run.metadata.deviceRun : undefined,
+          target: targetLabel(run, outcomes),
           createdAt: run.createdAt,
           isLive: isRunLive(run, outcomes),
           steps: stepsForRun(run, outcomes),

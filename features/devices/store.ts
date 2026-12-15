@@ -46,8 +46,8 @@ export function deviceStore(query: Query) {
     const created = await query(`WITH claimed AS (
         DELETE FROM device_pairings WHERE selector = $1 AND code_hash = $2 AND expires_at > now()
         RETURNING user_id, org_id, name
-      ) INSERT INTO devices (user_id, org_id, name, token_hash)
-      SELECT user_id, org_id, name, $3 FROM claimed RETURNING id`, [selector, hash(secret), hash(token)])
+      ) INSERT INTO devices (user_id, org_id, name, token_hash, credential_expires_at)
+      SELECT user_id, org_id, name, $3, now() + interval '90 days' FROM claimed RETURNING id`, [selector, hash(secret), hash(token)])
     return created.length ? { organization: attempt.organization, name: attempt.name, token } : null
   }
 

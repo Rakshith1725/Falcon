@@ -40,6 +40,7 @@ export function InspectorPanel({ selection }: { selection: ConsoleSelection }) {
     <div className="flex size-full flex-col">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <NodeIcon type={step.type} />
+        <span className="text-xs text-muted-foreground">{run?.target} · {run?.status}</span>
         <span className="truncate text-xs font-semibold">{step.title}</span>
       </div>
       {step.error ? (

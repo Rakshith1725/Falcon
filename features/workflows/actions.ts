@@ -5,7 +5,7 @@ import { auth } from "@clerk/nextjs/server"
 import { runs, tasks } from "@trigger.dev/sdk"
 import { revalidatePath } from "next/cache"
 import { redirect } from "next/navigation"
-import { after } from "next/server"
+import { requestCancellation } from "@/features/devices/outcome"
 
 import type { runWorkflowTask } from "@/features/workflows/tasks/run-workflow";
 
@@ -16,14 +16,6 @@ import { randomUUID } from "node:crypto"
 import { freezeRun, isId, type ExecutionTarget } from "@/features/devices/execution"
 import { executions } from "@/features/devices/execution-server"
 import { currentOwner } from "@/features/devices/server"
-
-export async function listExecutionTargets() {
-  return executions.targets(await currentOwner())
-}
-
-export async function deviceRunOutcomes(workflow: string) {
-  return executions.outcomes(await currentOwner(), workflow)
-}
 
 export async function acknowledgeDeviceReview(run: string) {
   await executions.review(await currentOwner(), run)
@@ -112,7 +104,8 @@ export async function runWorkflowAction({
       { workflowId: id, orgId, userId, name, ...snapshot, deviceRun },
       {
         tags: [deviceRun ? `device:${id}:${userId}` : `workflow:${id}`],
-        ...(deviceRun ? { maxAttempts: 2, ttl: "45s", metadata: { deviceRun }, idempotencyKey: deviceRun } : {}),
+        metadata: { executionTarget: typeof target === "object" ? "device" : target, ...(deviceRun ? { deviceRun } : {}) },
+        ...(deviceRun ? { maxAttempts: 2, ttl: "45s", idempotencyKey: deviceRun } : { maxAttempts: 1 }),
       }
     )
     .catch(async () => {
@@ -133,18 +126,16 @@ export async function runWorkflowAction({
 export async function cancelWorkflowRunAction(runId: string, deviceRun?: string) {
   const { userId, orgId } = await currentOwner()
   if (isId(deviceRun)) {
-    // Persist the fence first, even if the orchestration service is unreachable.
-    if (!await executions.cancel({ userId, orgId }, deviceRun)) return
-    after(async () => {
-      try {
-        const run = await runs.retrieve<typeof runWorkflowTask>(runId)
-        if (run.taskIdentifier === "run-workflow" && run.payload?.deviceRun === deviceRun &&
-            run.payload.orgId === orgId && run.payload.userId === userId) await runs.cancel(runId)
-      } catch {
-        // The durable fence also applies when the worker's bounded wait ends.
+    return requestCancellation(
+      () => executions.cancel({ userId, orgId }, deviceRun),
+      async () => {
+        const run = await runs.retrieve<typeof runWorkflowTask>(runId, { retry: { maxAttempts: 1 } })
+        if (run.taskIdentifier !== "run-workflow" || run.payload?.deviceRun !== deviceRun ||
+            run.payload.orgId !== orgId || run.payload.userId !== userId)
+          throw new Error("Run unavailable")
+        await runs.cancel(runId, { retry: { maxAttempts: 1 } })
       }
-    })
-    return
+    )
   }
   const run = await runs.retrieve<typeof runWorkflowTask>(runId)
   if (

@@ -1,9 +1,24 @@
 import { attachCompanionBrowser } from "../features/workflows/lib/workflow-browser.ts"
-import { openUrl } from "../features/workflows/nodes/open-url.ts"
-import { ProfileVerificationError } from "./profile.mjs"
+import { openUrl, HttpNavigationError } from "../features/workflows/nodes/open-url.ts"
+import { ProfileVerificationError, lockProfile } from "./profile.mjs"
 
 class DeviceReadError extends Error {}
-class NavigationUncertain extends Error {}
+class NavigationUncertain extends Error {
+  constructor() { super("Navigation outcome uncertain. Review required.") }
+}
+
+export async function navigateApproved(stagehand, page, address, allowed) {
+  try {
+    const { title } = await openUrl({ stagehand, page, url: address })
+    if (!allowed(page.url())) throw new NavigationUncertain()
+    return title
+  } catch (error) {
+    // An HTTP error is a known response. A timeout, lost CDP connection or
+    // failed final-origin check cannot establish the effect of navigation.
+    if (error instanceof HttpNavigationError) throw error
+    throw new NavigationUncertain()
+  }
+}
 
 export async function readHeading(page, origin, instruction) {
   const supported = ["return the signed-in h1 heading verbatim", "read heading", "read the heading", "h1"]
@@ -19,19 +34,7 @@ export async function readHeading(page, origin, instruction) {
   return heading.slice(0, 4096)
 }
 
-export function approvedOrigin(input) {
-  const url = new URL(input)
-  const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)
-  if (
-    (url.protocol !== "https:" && !(loopback && url.protocol === "http:")) ||
-    url.username ||
-    url.password ||
-    url.href !== url.origin + "/"
-  ) {
-    throw new Error("Approve an HTTPS origin or a loopback HTTP test origin.")
-  }
-  return url.origin
-}
+import { approvedOrigin } from "./origin.mjs"
 
 export async function openWorkflowTab(origin, address) {
   const allowed = (raw) => {
@@ -45,16 +48,17 @@ export async function openWorkflowTab(origin, address) {
   }
   if (!allowed(address))
     throw new Error("URL is outside the locally approved origin.")
-  const stagehand = await attachCompanionBrowser()
-  let page
+  const unlock = await lockProfile()
+  let stagehand, page
   async function close() {
     try {
       await page?.close()
     } finally {
-      await stagehand.close()
+      try { await stagehand?.close() } finally { await unlock() }
     }
   }
   try {
+    stagehand = await attachCompanionBrowser()
     await stagehand.init()
     page = await stagehand.context.newPage()
     await page.sendCDP("Network.setBypassServiceWorker", { bypass: true })
@@ -70,11 +74,7 @@ export async function openWorkflowTab(origin, address) {
         .catch(() => {})
     })
     await session.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] })
-    const { title } = await openUrl({ stagehand, page, url: address }).catch(() => {
-      // A timeout does not establish whether the server processed the request.
-      throw new NavigationUncertain()
-    })
-    if (!allowed(page.url())) throw new Error("Unexpected navigation.")
+    const title = await navigateApproved(stagehand, page, address, allowed)
     return {
       title,
       close,

@@ -1,9 +1,10 @@
+import { diagnostic, diagnosticOptions } from "../lib/diagnostics"
 import { tasks } from "@trigger.dev/sdk";
 import * as Sentry from "@sentry/node";
 
 // Initialize Sentry for the Trigger.dev runtime
 Sentry.init({
-  defaultIntegrations: false,
+  ...diagnosticOptions,
   // The Data Source Name (DSN) is a unique identifier for your Sentry project.
   dsn:
     process.env.SENTRY_DSN ??
@@ -12,12 +13,6 @@ Sentry.init({
     process.env.NODE_ENV === "production" ? "production" : "development",
 });
 
-// Register a global onFailure hook to capture task errors
-tasks.onFailure(({ payload, error, ctx }) => {
-  Sentry.captureException(error, {
-    extra: {
-      payload,
-      ctx,
-    },
-  });
+tasks.onFailure(() => {
+  Sentry.captureEvent(diagnostic("task"))
 });

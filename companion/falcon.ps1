@@ -6,6 +6,10 @@ if (!$Origin.IsAbsoluteUri -or $Origin.Scheme -ne 'https' -or $Origin.UserInfo -
     $Origin.AbsolutePath -ne '/' -or $Origin.Query -or $Origin.Fragment) {
     throw 'Enter the HTTPS origin of your Falcon dashboard.'
 }
+if ($TestOrigin) {
+    $TestOrigin = & node (Join-Path $PSScriptRoot 'origin.mjs') $TestOrigin
+    if ($LASTEXITCODE -ne 0 -or !$TestOrigin) { throw 'Enter a valid test origin.' }
+}
 $base = $Origin.GetLeftPart([UriPartial]::Authority)
 $resource = "Falcon companion $base"
 $vault = [Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime]::new()
