@@ -14,6 +14,6 @@ export function executionPost(endpoint, credential, session) {
       body: JSON.stringify({ action, session, ...data }),
     })
     if (!response.ok) throw Object.assign(new Error("Session unavailable"), { status: response.status })
-    if (action === "poll") return response.json()
+    if (["poll", "stop", "status"].includes(action)) return response.json()
   }
 }

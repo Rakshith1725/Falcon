@@ -1,5 +1,6 @@
 "use client"
 
+import { diagnostic } from "@/lib/diagnostics"
 import * as Sentry from "@sentry/nextjs"
 import NextError from "next/error"
 import { useEffect } from "react"
@@ -10,7 +11,7 @@ export default function GlobalError({
   error: Error & { digest?: string }
 }) {
   useEffect(() => {
-    Sentry.captureException(error)
+    Sentry.captureEvent(diagnostic("render"))
   }, [error])
 
   return (

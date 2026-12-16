@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 
@@ -5,6 +8,22 @@ export class ProfileVerificationError extends Error {
   constructor() {
     super("Cannot verify the dedicated Falcon Chrome profile. Launch FalconChrome with --enable-automation, loopback debugging and port 0 as shown in the README.")
   }
+}
+
+// Keep the lock in the automation child. Windows releases its named pipe
+// on exit, including a forced local Stop. No lock file touches Chrome.
+export async function lockProfile() {
+  const path = await realpath(join(process.env.LOCALAPPDATA, "FalconChrome"))
+    .catch(() => { throw new ProfileVerificationError() })
+  const id = createHash("sha256").update(path.toLowerCase()).digest("hex").slice(0, 32)
+  const name = "falcon-chrome-" + id
+  const endpoint = process.platform === "win32" ? "\\\\.\\pipe\\" + name : join(tmpdir(), name)
+  const server = createServer(socket => socket.destroy())
+  await new Promise((resolve, reject) => {
+    server.once("error", () => reject(new Error("Falcon Chrome profile is busy or unavailable.")))
+    server.listen(endpoint, resolve)
+  })
+  return () => new Promise(resolve => server.close(resolve))
 }
 
 async function browserArguments(endpoint) {

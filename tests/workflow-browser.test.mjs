@@ -15,12 +15,39 @@ import { openUrl } from "../features/workflows/nodes/open-url.ts"
 import { act } from "../features/workflows/nodes/act.ts"
 import { observe } from "../features/workflows/nodes/observe.ts"
 import { extract } from "../features/workflows/nodes/extract.ts"
-import { openWorkflowTab, readHeading } from "../companion/browser.mjs"
+import { openWorkflowTab, readHeading, navigateApproved } from "../companion/browser.mjs"
+import { lockProfile } from "../companion/profile.mjs"
 import { serveDevice } from "../companion/session.mjs"
 import { WebSocketServer } from "ws"
 
 const org = "fixture-org"
 const fixturePage = await readFile(new URL("./fixtures/signed-in.html", import.meta.url), "utf8")
+
+test("remote cancellation acknowledges only after disconnecting automation", async () => {
+  const events = []
+  const worker = new EventEmitter()
+  worker.send = () => events.push("open")
+  worker.kill = () => { events.push("detach"); worker.emit("exit") }
+  const signal = new AbortController().signal
+  await serveDevice({
+    signal, origin: "https://test.invalid", launch: () => worker,
+    notify: message => events.push(message),
+    post: async (action, body, request) => {
+      if (action === "poll") {
+        if (events.length) return { run: "demo", cancel: true }
+        return { run: "demo", command: { run: "demo", command: { type: "open-url" },
+          operation: randomUUID(), claim: randomUUID(), deadline: new Date(Date.now() + 15000).toISOString() } }
+      }
+      if (action === "stop") {
+        assert.ok(request instanceof AbortSignal)
+        assert.equal(body.stopped, true)
+        events.push("ack")
+        return { ...body, state: "cancelled" }
+      }
+    },
+  })
+  assert.deepEqual(events, ["open", "Cancellation requested.", "detach", "ack", "Cancellation confirmed."])
+})
 
 test("device reads only the literal heading and fails closed", async t => {
   const document = html.parse(fixturePage)
@@ -45,18 +72,88 @@ test("local Stop disconnects a busy browser before another command can run", asy
   const stop = new AbortController()
   const calls = []
   const worker = new EventEmitter()
-  worker.kill = () => { calls.push("disconnect") }
+  worker.kill = () => { calls.push("disconnect"); worker.emit("exit") }
   worker.send = () => { calls.push("execute"); stop.abort() }
   await serveDevice({
     signal: stop.signal, origin: "https://test.invalid", launch: () => worker,
     post: async action => {
       calls.push(action)
       if (action === "poll") return { run: "demo", command: {
-        run: "demo", command: { type: "open-url" }, deadline: new Date(Date.now() + 10000).toISOString(),
+        run: "demo", claim: randomUUID(), operation: randomUUID(), command: { type: "open-url" }, deadline: new Date(Date.now() + 10000).toISOString(),
       } }
     },
   })
-  assert.deepEqual(calls, ["connect", "poll", "execute", "disconnect", "stop"])
+  assert.deepEqual(calls, ["connect", "poll", "authorize", "execute", "disconnect", "stop", "disarm"])
+})
+
+test("local Stop reports connection loss if the acknowledgement times out", async () => {
+  const stop = new AbortController()
+  const messages = []
+  await serveDevice({
+    signal: stop.signal, origin: "https://test.invalid", notify: message => messages.push(message),
+    post: async (action, body, signal) => {
+      if (action === "poll") return { run: "timeout", cancel: true }
+      if (action === "stop") {
+        assert.equal(body.stopped, true)
+        assert.ok(signal instanceof AbortSignal)
+        throw new DOMException("private details", "TimeoutError")
+      }
+    },
+  })
+  assert.deepEqual(messages, ["Cancellation requested.", "Connection lost. Check the run before retrying."])
+})
+
+test("delayed commands withdrawn by cancellation or revocation never reach Chrome", async () => {
+  for (const status of [401, 409]) {
+    let executions = 0
+    const calls = []
+    const serve = serveDevice({
+      origin: "https://test.invalid", signal: new AbortController().signal,
+      launch() { executions++; throw new Error("Unexpected browser") },
+      async post(action) {
+        calls.push(action)
+        if (action === "poll") return { run:"demo", command:{ run:"demo", step:"open",
+          command:{type:"open-url"}, operation:"op", claim:"claim", deadline:new Date(Date.now()+90000).toISOString() } }
+        if (action === "authorize") throw Object.assign(new Error("withdrawn"), {status})
+        if (action === "status") return {state:"cancelling"}
+      },
+    })
+    if (status === 401) await assert.rejects(serve, /withdrawn/)
+    else await serve
+    assert.equal(executions, 0)
+    assert.equal(calls.filter(action => action === "poll").length, 1)
+  }
+})
+
+test("conflict recovery reads status only and an unmatched acknowledgement cannot confirm", async () => {
+  const worker = new EventEmitter(), messages = []
+  let count = 0, polls = 0, checks = 0
+  worker.send = () => worker.emit("message", {text:String(++count)})
+  worker.kill = () => worker.emit("exit")
+  await serveDevice({ origin:"https://test.invalid", signal:new AbortController().signal,
+    launch:() => worker, notify:m => messages.push(m),
+    async post(action, body) {
+      if (action === "poll") {
+        assert.equal(++polls, 1)
+        return {run:"demo", command:{run:"demo", operation:"op", claim:"claim", step:"open",
+          command:{type:"open-url"}, deadline:new Date(Date.now()+90000).toISOString()}}
+      }
+      if (action === "result") throw Object.assign(new Error("conflict"), {status:409})
+      if (action === "status") { checks++; return {state:"cancelling"} }
+      if (action === "stop") return {...body, run:"other", state:"cancelled"}
+    } })
+  assert.deepEqual([polls, count, checks], [1,1,1])
+  assert.ok(!messages.includes("Cancellation confirmed."))
+})
+
+test("post-navigation validation failure is uncertain and never repeats navigation", async () => {
+  let count = 0
+  const page = { goto:async () => { count++; return null }, title:async () => "title", url:() => "other" }
+  await assert.rejects(navigateApproved({}, page, "fixture", () => false), /uncertain/)
+  assert.equal(count, 1)
+  page.goto = async () => ({status:() => 503})
+  page.title = async () => "Error document with h1"
+  await assert.rejects(navigateApproved({}, page, "fixture", () => true), /HTTP 503/)
 })
 
 function setEnv(t, values) {
@@ -81,7 +178,7 @@ test("a persistently unavailable result endpoint exhausts three attempts and det
   await assert.rejects(serveDevice({
     origin: "https://test.invalid", signal: stop.signal, launch: () => worker,
     post: async (action, body, signal) => {
-      if (action === "poll") return { run: "run", command: { run: "run", step: "open", claim: "claim",
+      if (action === "poll") return { run: "run", command: { run: "run", step: "open", claim: "claim", operation: randomUUID(),
         command: { type: "open-url" }, deadline: new Date(Date.now() + 90000).toISOString() } }
       if (action === "result") {
         assert.ok(signal instanceof AbortSignal)
@@ -164,6 +261,19 @@ test("rejected discovery responses cannot redirect the worker or supply a remote
   )
 })
 
+test("two paired identities cannot control one physical profile concurrently", async t => {
+  const root = await mkdtemp(join(tmpdir(), "falcon-isolation-"))
+  t.after(() => rm(root, {recursive:true,force:true}))
+  await mkdir(join(root, "FalconChrome"))
+  setEnv(t, {LOCALAPPDATA:root})
+  const release = await lockProfile()
+  try {
+    await assert.rejects(openWorkflowTab("https://test.invalid", "https://test.invalid/"), /busy/)
+  } finally { await release() }
+  const again = await lockProfile()
+  await again()
+})
+
 test("only the debugger belonging to the dedicated Falcon profile is accepted", async t => {
   const root = await mkdtemp(join(tmpdir(), "falcon-profile-check-"))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -212,7 +322,20 @@ test(
     // This fixture issues its own short-lived test login. Assertions check the
     // protected page as a user would, without reading or printing browser storage.
     let outsideRequests = 0
+    const interrupt = new AbortController()
+    let fixtureCounter = 0
     const server = createServer((req, res) => {
+      if (req.url === "/slow") {
+        fixtureCounter++
+        interrupt.abort()
+        const timer = setTimeout(() => res.end("<h1>Late</h1>"), 2000)
+        res.on("close", () => clearTimeout(timer))
+        return
+      }
+      if (req.url === "/error") {
+        res.writeHead(503, {"Content-Type":"text/html"}).end("<h1>Failed fixture</h1>")
+        return
+      }
       if (req.url === "/outside") outsideRequests++
       if (req.url === "/leave-origin") {
         res.writeHead(302, { Location: `http://localhost:${server.address().port}/outside` }).end()
@@ -342,6 +465,7 @@ test(
     await t.test("local coordinator simulation returns the signed-in heading through the companion process", async () => {
       await assert.rejects(openWorkflowTab(origin, "https://example.org"), /approved origin/)
       await assert.rejects(openWorkflowTab(origin, origin + "/leave-origin"))
+      await assert.rejects(openWorkflowTab(origin, origin + "/error"), /HTTP 503/)
       assert.equal(outsideRequests, 0)
       const targets = async () => (await (await fetch(cdp + "/json/list")).json()).filter(t => t.type === "page")
       const original = await targets()
@@ -351,7 +475,7 @@ test(
       const commands = [
         { type: "open-url", value: origin + "/account" },
         { type: "extract", value: "Return the signed-in h1 heading verbatim" },
-      ].map(command => ({ run, step: command.type, command, claim: randomUUID(), deadline }))
+      ].map(command => ({ run, step: command.type, command, operation: randomUUID(), claim: randomUUID(), deadline }))
       const outputs = []
       let sent = 0
       let disconnected = false
@@ -377,6 +501,27 @@ test(
       assert.equal(outputs[0], "Test account")
       assert.match(outputs[1], /Test account/i)
       assert.deepEqual((await targets()).map(t => t.id), original.map(t => t.id))
+    })
+    await t.test("local Stop during real navigation disconnects automation and leaves Chrome open", async () => {
+      const command = { run:randomUUID(), step:"open", operation:randomUUID(), claim:randomUUID(),
+        deadline:new Date(Date.now()+30000).toISOString(), command:{type:"open-url",value:origin+"/slow"} }
+      let delivered = false, results = 0
+      const messages = []
+      await serveDevice({origin, signal:AbortSignal.any([interrupt.signal,AbortSignal.timeout(30000)]),
+        notify:message=>messages.push(message),
+        async post(action, body) {
+          if (action === "poll") {
+            if (delivered) return {run:command.run, operation:command.operation, claim:command.claim}
+            delivered = true
+            return {run:command.run,command}
+          }
+          if (action === "result") results++
+          if (action === "stop") return {...body,state:"cancelled"}
+        }})
+      assert.equal(fixtureCounter,1)
+      assert.equal(results,0)
+      assert.ok(messages.includes("Cancellation confirmed."))
+      assert.ok((await fetch(cdp + "/json/version")).ok)
     })
   }
 )

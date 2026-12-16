@@ -1,5 +1,6 @@
 import toposort from "toposort"
-import { logger, metadata, task, wait } from "@trigger.dev/sdk"
+import { AbortTaskRunError, logger, metadata, task, wait } from "@trigger.dev/sdk"
+import { checkedOutput } from "@/features/workflows/lib/step-result"
 import type { WorkflowGraph } from "@/lib/db/schema"
 import type { ExecutionTarget } from "@/features/devices/execution"
 import { executions } from "@/features/devices/execution-server"
@@ -23,12 +24,12 @@ export type RunStep = {
   // the console can render a step without re-reading the graph.
   type: NodeType
   title: string
-  status: "pending" | "running" | "done" | "failed"
+  status: "pending" | "running" | "done" | "failed" | "cancelled" | "interrupted" | "lost" | "uncertain"
   // Wall-clock time the executor took, set once the step leaves "running".
   durationMs?: number
   // Whatever the executor returned, kept for the console's per-step detail view.
   output?: unknown
-  // The thrown error's message, set only when status is "failed".
+  // Only a fixed diagnostic is safe to publish here.
   error?: string
 }
 
@@ -39,7 +40,16 @@ export const runWorkflowTask = task({
   id: "run-workflow",
   // One local profile has one active browser shared by all local runs.
   queue: process.env.BROWSER_MODE === "LOCAL" ? { concurrencyLimit: 1 } : undefined,
-  run: async ({ workflowId, orgId, graph, name, target, deviceRun }: RunInput, { ctx }) => {
+  async onCancel({ payload }: { payload: RunInput }) {
+    if (payload.deviceRun && payload.userId) {
+      await executions.cancel({ userId: payload.userId, orgId: payload.orgId }, payload.deviceRun)
+    }
+  },
+  run: async ({ workflowId, orgId, graph, name, target, deviceRun }: RunInput, { ctx, signal }) => {
+    // An infrastructure retry can re-enter after a click, Agent or email.
+    // Only the paired-device path has durable receipts for safe replay.
+    if (ctx.attempt.number > 1 && (!deviceRun || typeof target !== "object" || !target))
+      throw new AbortTaskRunError("Execution interrupted. Review earlier actions before another attempt.")
     const workflow = graph ? { graph, name } : await getWorkflow(orgId, workflowId)
     if (!workflow?.graph) throw new Error(`Workflow ${workflowId} has no graph`)
 
@@ -56,7 +66,7 @@ export const runWorkflowTask = task({
       )
       .filter((id) => connected.has(id))
 
-    logger.log(`Running workflow ${workflow.name}`, { steps: order.length })
+    logger.log("Running workflow", { steps: order.length })
 
     // Seed every step as "pending" up front and publish, so the canvas can render
     // the full run as a list of spinners before any node starts. type and title
@@ -66,8 +76,8 @@ export const runWorkflowTask = task({
       const node = byId.get(nodeId)!
       return {
         nodeId,
-        type: node.data.type,
-        title: node.data.title,
+        type: node.data?.type,
+        title: typeof node.data?.title === "string" ? node.data.title : "Unknown step",
         status: "pending",
       }
     })
@@ -77,8 +87,6 @@ export const runWorkflowTask = task({
     // this one boundary rather than constraining the shape the console reads.
     const publishSteps = () =>
       metadata.set("steps", steps as unknown as DeserializedJson[])
-
-    publishSteps()
 
     let stagehand: Stagehand | undefined
     const getStagehand = async () => {
@@ -109,74 +117,88 @@ export const runWorkflowTask = task({
         const id = order[i]
         const step = steps[i]
         const node = byId.get(id)!
-        logger.log(`Running step: ${node.data.title}`)
-
-        // A node with no executor (the start trigger) does no work and produces no
-        // output — mark it done rather than leaving it "pending", which reads as
-        // skipped forever in the console.
-        const executor = nodeExecutors[node.data.type]
-        if (!executor) {
-          step.status = "done"
-          publishSteps()
-          continue
-        }
-
-        // Mark running before the executor and flush immediately: the "done" set
-        // below happens before the SDK's next background flush, so without forcing
-        // it here the "running" state is overwritten and the canvas never spins.
-        step.status = "running"
-        publishSteps()
-        await metadata.flush()
-
-        // Swap {{ nodeId.path }} placeholders for upstream output before running.
-        const values = Object.fromEntries(
-          Object.entries(node.data.values).map(([key, text]) => [
-            key,
-            interpolate({ text, outputs }),
-          ])
-        )
-
-        // Time the executor so the console can show how long the step took, on
-        // both the success and failure paths.
         const startedAt = Date.now()
+        let failure = "Step execution failed."
         try {
+          signal.throwIfAborted()
+          if (i === 0 && deviceRun) metadata.set("deviceRun", deviceRun)
+          logger.log("Running step", { index: i })
+          if (step.type === "start") {
+            step.status = "done"
+            publishSteps()
+            continue
+          }
+          const executor = Object.hasOwn(nodeExecutors, step.type) && nodeExecutors[step.type]
+          if (!executor || typeof executor !== "function") {
+            failure = "Unsupported workflow action."
+            throw new Error(failure)
+          }
+          step.status = "running"
+          publishSteps()
+          await metadata.flush()
+          const values = Object.fromEntries(
+            Object.entries(node.data.values).map(([key, text]) => [
+              key, interpolate({ text, outputs }),
+            ])
+          )
+          signal.throwIfAborted()
           let output: unknown
           if (typeof target === "object") {
             const type = node.data.type
             if (!deviceRun || (type !== "open-url" && type !== "extract")) throw new Error("Unsupported device step")
-            const token = await wait.createToken({ timeout: "90s" })
-            await executions.dispatch(deviceRun, id, { type, value: type === "open-url" ? values.url : values.instruction }, token.id)
-            const resumed = await wait.forToken(token)
-            if (!resumed.ok) throw new Error("Device command expired.")
-            const text = await executions.result(deviceRun, id)
+            const token = await wait.createToken({ timeout: "90s", idempotencyKey: `${deviceRun}:${id}` })
+            signal.throwIfAborted()
+            const operation = await executions.dispatch(deviceRun, id, {
+              type, value: type === "open-url" ? values.url : values.instruction,
+            }, token.id)
+            let text = operation.text
+            if (text === undefined && operation.wait) {
+              // A lost wakeup can time out even when Postgres accepted the
+              // result on time. Only a matching persisted receipt can advance.
+              await wait.forToken(operation.wait)
+              text = await executions.result(deviceRun, id)
+            }
+            if (text === undefined) throw new Error("Missing device result.")
             output = type === "extract" ? { extraction: text } : { url: values.url, title: text }
           } else {
-            output = await executor({ values, getStagehand })
+            output = checkedOutput(await executor({ values, getStagehand }))
           }
           outputs[id] = output
           step.output = output
-        } catch (error) {
+          step.status = "done"
+          step.durationMs = Date.now() - startedAt
+          publishSteps()
+          await metadata.flush()
+        } catch {
           // Flush the "failed" state before the throw unwinds the run: a thrown run
           // returns no output, so this flushed metadata is the only way the canvas
           // ever learns which node failed — and the only place its error survives.
-          step.status = "failed"
+          step.status = signal.aborted ? "cancelled" : "failed"
           step.durationMs = Date.now() - startedAt
-          step.error = error instanceof Error ? error.message : String(error)
-          publishSteps()
-          await metadata.flush()
-          throw error
+          step.error = signal.aborted ? "Execution cancelled." :
+            deviceRun ? "Device step stopped. Check the run status." : failure
+          try {
+            publishSteps()
+            await metadata.flush()
+          } catch {
+            // A broken metadata channel must never turn an executor failure
+            // into an automatic retry of an unprotected browser action.
+            logger.log("Step status unavailable", { index: i })
+          }
+          if (deviceRun && ctx.attempt.number < 2 && !signal.aborted &&
+              await executions.canRetry(deviceRun).catch(() => true))
+            throw new Error(step.error)
+          if (deviceRun && !signal.aborted) await executions.release(deviceRun).catch(() => {})
+          throw new AbortTaskRunError(step.error)
         }
-
-        step.status = "done"
-        step.durationMs = Date.now() - startedAt
-        publishSteps()
       }
       return { steps, browserbaseSessionId: stagehand?.browserbaseSessionID }
     } finally {
-      if (deviceRun) await executions.release(deviceRun)
       // In v3 this disconnects an externally attached CDP context. Cloud
       // sessions retain their original end-of-run cleanup behavior.
-      await stagehand?.close()
+      await stagehand?.close().catch(() => {
+        throw new AbortTaskRunError("Browser cleanup failed.")
+      })
     }
   },
 })

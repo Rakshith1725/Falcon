@@ -14,6 +14,7 @@ export function NodeIcon({
   running?: boolean
   className?: string
 }) {
+  if (!Object.hasOwn(nodeRegistry, type)) return <span aria-label="Unsupported step">?</span>
   const def = nodeRegistry[type]
   const Icon = def.icon
   return (

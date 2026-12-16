@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState, useTransition } from "react"
+import { useState, useTransition } from "react"
 import { useReactFlow, useStore } from "@xyflow/react"
 import {  MoreHorizontal, Play, Square, Trash2 } from "lucide-react"
 import { toast } from "sonner"
@@ -25,13 +25,14 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 
 import {
+  acknowledgeDeviceReview,
   cancelWorkflowRunAction,
   deleteWorkflowAction,
-  listExecutionTargets,
   runWorkflowAction,
 } from "@/features/workflows/actions"
 import { NodeIcon } from "@/features/workflows/components/node-icon"
-import { useLiveRun } from "@/features/workflows/components/workflow-runs-provider"
+import { useConsoleRuns, useWorkflowRuns } from "@/features/workflows/components/workflow-runs-provider"
+import { outcomeLabel, stopControls } from "@/features/devices/outcome"
 import { useUpstreamConnections } from "@/features/workflows/hooks/use-upstream-connections"
 import { validateGraph } from "@/features/workflows/lib/validate-graph"
 import {
@@ -342,45 +343,59 @@ function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
   const { getNodes, getEdges } = useReactFlow<StepNodeType>()
   const [isPending, startTransition] = useTransition()
   const [target, setTarget] = useState<string>(defaultTarget)
-  const [devices, setDevices] = useState<Awaited<
-    ReturnType<typeof listExecutionTargets>
-  > | null>([])
-  useEffect(() => {
-    let mounted = true
-    async function refresh() {
-      const rows = await listExecutionTargets().catch(() => null)
-      if (mounted) setDevices(rows)
-    }
-    void refresh()
-    const timer = setInterval(refresh, 5000)
-    return () => {
-      mounted = false
-      clearInterval(timer)
-    }
-  }, [])
-  // The run in flight, if any. At most one is live at a time, so its presence
-  // decides which mode the button is in.
-  const liveRun = useLiveRun()
+  const { outcomes, devices, unavailable } = useWorkflowRuns()
+  const liveRuns = stopControls(useConsoleRuns())
+  const issue = outcomes.find(row =>
+    (row.workflow === workflowId || row.device === target) &&
+    (row.state === "cancelling" || row.review === "required"))
+  const [requested, setRequested] = useState("")
 
-  if (liveRun) {
+  if (liveRuns.length) {
+    // The callback captures exactly the labelled run, even when another
+    // realtime subscription updates between rendering and clicking Stop.
     return (
-      <Button
-        size="sm"
-        variant="destructive"
-        disabled={isPending}
-        onClick={() => {
-          startTransition(async () => {
-            try {
-              await cancelWorkflowRunAction(liveRun.id)
-            } catch {
-              toast.error("Couldn't stop the run.")
-            }
-          })
-        }}
-      >
-        <Square fill="currentColor" />
-        Stop
-      </Button>
+      <div className="flex flex-wrap gap-1">
+        {liveRuns.map(run => (
+          <Button key={run.id} size="sm" variant="destructive"
+            disabled={isPending || requested === run.id}
+            onClick={() => {
+              startTransition(async () => {
+                try {
+                  setRequested(run.id)
+                  const result = await cancelWorkflowRunAction(run.id, run.deviceRun)
+                  if (result === "unconfirmed")
+                    toast.warning("Device stop requested. Trigger.dev cancellation is unconfirmed.")
+                  if (result === "terminal") setRequested("")
+                } catch {
+                  setRequested("")
+                  toast.error("Couldn't stop the run.")
+                }
+              })
+            }}>
+            <Square fill="currentColor" />
+            {requested === run.id ? "Cancellation requested" : "Stop"} {run.target} · {run.id.slice(-6)}
+          </Button>
+        ))}
+      </div>
+    )
+  }
+
+  if (issue) {
+    return (
+      <div className="min-w-0 text-right text-xs">
+        <p role="status">{issue.name} · {outcomeLabel(issue)}</p>
+        {issue.state !== "cancelling" && (
+          <Button size="sm" variant="outline" disabled={isPending}
+            onClick={() => {
+              if (!window.confirm("Check the last action in Falcon Chrome. It may have taken effect. Have you reviewed it and decided it is safe to allow another run?")) return
+              startTransition(async () => {
+                await acknowledgeDeviceReview(issue.id).catch(() => toast.error("Could not save the review."))
+              })
+            }}>
+            Review outcome
+          </Button>
+        )}
+      </div>
     )
   }
 
@@ -394,7 +409,7 @@ function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
       >
         <option value="worker">Local development worker</option>
         <option value="cloud">Browserbase cloud</option>
-        {devices === null && <option disabled>Device list unavailable</option>}
+        {unavailable && <option disabled>Device list unavailable</option>}
         {devices?.map((d) => (
           <option key={d.id} value={d.id} disabled={d.status === "offline"}>
             {d.name} ({d.status})
@@ -408,7 +423,7 @@ function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
           isPending ||
           (target !== "worker" &&
             target !== "cloud" &&
-            !devices?.some((d) => d.id === target && d.status === "online"))
+            (unavailable || !devices.some((d) => d.id === target && d.status === "online")))
         }
         onClick={() => {
           const graph = { nodes: getNodes(), edges: getEdges() }
@@ -428,12 +443,8 @@ function RunButton({ workflowId, defaultTarget }: RunControlsProps) {
                     ? target
                     : { deviceId: target },
               })
-            } catch (error) {
-              toast.error(
-                error instanceof Error
-                  ? error.message
-                  : "Could not start the run."
-              )
+            } catch {
+              toast.error("Could not start the run. Check the target and run status.")
             }
           })
         }}

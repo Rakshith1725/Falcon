@@ -1,3 +1,4 @@
+import { diagnostic } from "./lib/diagnostics"
 import * as Sentry from "@sentry/nextjs"
 
 export async function register() {
@@ -10,5 +11,6 @@ export async function register() {
   }
 }
 
-// Automatically captures all unhandled server-side request errors
-export const onRequestError = Sentry.captureRequestError
+export function onRequestError() {
+  Sentry.captureEvent(diagnostic("request"))
+}
