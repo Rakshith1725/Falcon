@@ -42,3 +42,4 @@ next-env.d.ts
 .github
 trigger_dev_run.log
 AGENTS.md
+certificates
